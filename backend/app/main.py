@@ -232,12 +232,21 @@ def get_mcp_logs(limit: int = 25):
 def get_mcp_config(space_id: str):
     if not db.get_space(space_id):
         raise HTTPException(status_code=404, detail="Space not found")
-    backend_dir = str(ROOT_DIR / "backend")
     return {
         "mcpServers": {
             f"strata-{space_id}": {
-                "command": "uv",
-                "args": ["--directory", backend_dir, "run", "strata-mcp", "--space", space_id],
+                "command": "docker",
+                "args": [
+                    "exec",
+                    "-i",
+                    "strata-backend",
+                    "uv",
+                    "run",
+                    "--no-sync",
+                    "strata-mcp",
+                    "--space",
+                    space_id,
+                ],
             }
         }
     }

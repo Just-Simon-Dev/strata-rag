@@ -1,91 +1,93 @@
 # Strata
 
-**Project-scoped RAG workspace** with hybrid text + vector retrieval (**Qdrant + BM25 + RRF**), chunk inspection, a minimalistic React UI, and a scoped **FastMCP** server.
+**Project-scoped RAG workspace** with hybrid text + vector retrieval (**Qdrant + BM25 + RRF**), chunk inspection, a minimalistic React UI, and a scoped **FastMCP** server — all running via **Docker Compose**.
 
-## Features
-
-- **Isolated Project Spaces**: Every space gets its own Qdrant collection (`space_<slug>`), chunking parameters, and optional scoped MCP endpoint.
-- **Hybrid Retrieval (RRF)**: Combines dense cosine similarity from Qdrant with sparse BM25 lexical matching using Reciprocal Rank Fusion (`k=60`). Supports `hybrid`, `semantic`, and `bm25` modes plus `max_tokens` budgeting for agents.
-- **Structure-Aware Chunking & Deduplication**: Markdown heading-aware splitting, PDF page extraction, code-friendly chunking, and SHA-256 content-hash deduplication.
-- **Minimalistic Web UI**: Clean sidebar + 4-tab workspace (**Documents + Chunk Inspector**, **Retrieve Playground**, **MCP Tools + Live Logs**, **Space Settings**) with light/dark mode.
-- **Scoped MCP Server (`strata-mcp`)**: Exposes `list_spaces`, `search_space`, `get_document`, `ingest_note`, and `delete_source` (with live enable/disable gating from the UI and optional `--space <slug>` lock).
-- **Zero-Docker Quickstart**: Uses embedded local Qdrant (`data/qdrant`) and deterministic local embeddings (`local-ngram-384`) out of the box—or switch to Docker Qdrant, Ollama, or OpenAI-compatible embeddings via env vars.
-
-## Quickstart
-
-### 1. Backend API
+## Quickstart (Docker Compose)
 
 ```bash
-cd backend
-uv sync --extra dev
-uv run uvicorn app.main:app --reload --port 8000
+docker compose up --build -d
 ```
 
-### 2. Frontend UI (dev mode)
+Services started:
+- **UI**: `http://localhost:3000` (Nginx serving React build + proxying `/api/*`)
+- **Backend API**: `http://localhost:8000` (FastAPI + SQLite + hybrid retrieval)
+- **Qdrant Vector DB**: `http://localhost:6333` (persistent volume `qdrant_data`)
 
-```bash
-cd frontend
-npm install
-npm run dev
-```
+### Connect an MCP Client
 
-Open `http://localhost:5173`. (Or run `npm run build` and FastAPI will serve the built UI directly on `http://localhost:8000`.)
-
-### 3. Connect an MCP Client
-
-Copy the ready-made snippet from the **MCP Tools** tab in the UI, or add this to your MCP config:
+With the stack running, copy the ready-made snippet from the **MCP Tools** tab in the UI, or add this to your MCP config:
 
 ```json
 {
   "mcpServers": {
     "strata-core-backend": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/strata-rag/backend", "run", "strata-mcp", "--space", "core-backend"]
+      "command": "docker",
+      "args": ["exec", "-i", "strata-backend", "uv", "run", "--no-sync", "strata-mcp", "--space", "core-backend"]
     }
   }
 }
 ```
 
-## Optional: Qdrant Server & Neural Embeddings
+### Environment Overrides (Optional)
 
-Start Qdrant with Docker Compose:
-
-```bash
-docker compose up -d
-```
-
-Then configure environment variables:
+Pass via `.env` or shell before `docker compose up`:
 
 ```bash
-QDRANT_URL=http://localhost:6333
 EMBEDDING_PROVIDER=ollama        # local-hash | ollama | openai
 EMBEDDING_MODEL=bge-m3
 EMBEDDING_DIM=1024
-OLLAMA_URL=http://localhost:11434
+OLLAMA_URL=http://host.docker.internal:11434
 ```
 
-## Tests
+### Common Commands
 
 ```bash
-cd backend
-uv run pytest
+# View logs
+docker compose logs -f
+
+# Stop services (keeps data volumes)
+docker compose down
+
+# Stop and wipe all data
+docker compose down -v
+```
+
+## Features
+
+- **Isolated Project Spaces**: Every space gets its own Qdrant collection (`space_<slug>`), chunking settings, and scoped MCP endpoint.
+- **Hybrid Retrieval (RRF)**: Combines dense cosine similarity from Qdrant with sparse BM25 lexical matching using Reciprocal Rank Fusion (`k=60`). Supports `hybrid`, `semantic`, and `bm25` modes plus `max_tokens` budgeting.
+- **Structure-Aware Chunking & Deduplication**: Markdown heading-aware splitting, PDF page extraction, code-friendly chunking, and SHA-256 deduplication.
+- **Minimalistic Web UI**: **Documents + Chunk Inspector**, **Retrieve Playground**, **MCP Tools + Live Logs**, and **Space Settings** with light/dark mode.
+- **Scoped MCP Server (`strata-mcp`)**: Exposes `list_spaces`, `search_space`, `get_document`, `ingest_note`, and `delete_source` with live enable/disable gating from the UI.
+
+## Local Development (Optional)
+
+```bash
+# Backend tests
+cd backend && uv sync --extra dev && uv run pytest -v
+
+# Frontend dev server
+cd frontend && npm install && npm run dev
 ```
 
 ## Architecture
 
 ```
 strata-rag/
+├── docker-compose.yml       # Full stack: qdrant + backend + frontend
 ├── backend/
+│   ├── Dockerfile
 │   ├── app/
-│   │   ├── main.py          # FastAPI REST API + SPA static serving
+│   │   ├── main.py          # FastAPI REST API + Docker MCP config snippet
 │   │   ├── mcp_server.py    # FastMCP server with --space scoping & logging
 │   │   ├── retrieval.py     # Hybrid Qdrant + BM25 + RRF engine
-│   │   ├── vector_store.py  # Qdrant wrapper (embedded local or server)
+│   │   ├── vector_store.py  # Qdrant wrapper (server or embedded local)
 │   │   ├── embeddings.py    # Pluggable embeddings (local-hash / ollama / openai)
 │   │   ├── chunking.py      # Structure-aware chunker & PDF/text extraction
 │   │   ├── ingest.py        # Deduped ingestion, re-indexing, default seed
 │   │   └── db.py            # SQLite metadata, MCP toggles & call logs
 │   └── tests/test_api.py    # End-to-end API & retrieval tests
-├── frontend/                # Vite + React + TypeScript + Tailwind UI
-└── docker-compose.yml       # Optional Qdrant server
+└── frontend/
+    ├── Dockerfile           # Multi-stage Node 22 build -> Nginx Alpine
+    └── nginx.conf           # Serves SPA and proxies /api/* -> backend:8000
 ```
