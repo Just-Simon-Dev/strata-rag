@@ -13,9 +13,48 @@ Services started:
 - **Backend API**: `http://localhost:8000` (FastAPI + SQLite + hybrid retrieval)
 - **Qdrant Vector DB**: `http://localhost:6333` (persistent volume `qdrant_data`)
 
-### Connect an MCP Client
+### Connect an MCP Client (Antigravity / Cursor / Claude)
 
-With the stack running, copy the ready-made snippet from the **MCP Tools** tab in the UI, or add this to your MCP config:
+In **Antigravity**, add your server entry inside `"mcpServers"` in:
+- **Windows**: `C:\Users\User\.gemini\config\mcp_config.json`
+- **macOS / Linux**: `~/.gemini/config/mcp_config.json`
+
+#### Option A: Remote VM over SSH (recommended for production)
+
+Background MCP processes cannot prompt for an SSH password, so set up an SSH key once:
+
+```powershell
+# 1. Generate key on Windows (press Enter through prompts for no passphrase)
+ssh-keygen -t ed25519
+
+# 2. Copy public key to your VM (asks for password once)
+type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh root@YOUR_VM_IP "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+
+# 3. Verify passwordless login (should print OK)
+ssh -o BatchMode=yes root@YOUR_VM_IP "echo OK"
+```
+
+Then add to `mcp_config.json` (replace `YOUR_VM_IP`):
+
+```json
+{
+  "mcpServers": {
+    "strata-core-backend": {
+      "command": "ssh",
+      "args": [
+        "-o",
+        "BatchMode=yes",
+        "root@YOUR_VM_IP",
+        "docker exec -i strata-backend uv run --no-sync strata-mcp --space core-backend"
+      ]
+    }
+  }
+}
+```
+
+#### Option B: Local Docker Compose
+
+With the stack running locally, copy the ready-made snippet from the **MCP Tools** tab in the UI, or use:
 
 ```json
 {
@@ -27,6 +66,21 @@ With the stack running, copy the ready-made snippet from the **MCP Tools** tab i
   }
 }
 ```
+
+#### Option C: Local without Docker
+
+```json
+{
+  "mcpServers": {
+    "strata-core-backend": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/strata-rag/backend", "run", "strata-mcp", "--space", "core-backend"]
+    }
+  }
+}
+```
+
+To verify in Antigravity, open **Additional Options (`...`) → MCP Servers** and confirm `strata-core-backend` is connected (`list_spaces`, `search_space`, `get_document`, `ingest_note`, `delete_source`). Duplicate the entry with a different `--space <slug>` for each project.
 
 ### Environment Overrides (Optional)
 
