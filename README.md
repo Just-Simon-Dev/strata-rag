@@ -60,6 +60,17 @@ docker compose down -v
 - **Minimalistic Web UI**: **Documents + Chunk Inspector**, **Retrieve Playground**, **MCP Tools + Live Logs**, and **Space Settings** with light/dark mode.
 - **Scoped MCP Server (`strata-mcp`)**: Exposes `list_spaces`, `search_space`, `get_document`, `ingest_note`, and `delete_source` with live enable/disable gating from the UI.
 
+## VM Production Deployment
+
+Pull prebuilt GHCR images instead of building on the VM (keeps Qdrant and the backend internal, exposes only `127.0.0.1:3000`):
+
+```bash
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d
+```
+
+See [`Caddyfile.example`](Caddyfile.example) for automatic HTTPS + Basic Auth via Caddy, or protect access using Tailscale / Cloudflare Tunnel.
+
 ## CI/CD (GitHub Actions)
 
 The workflow in [`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml) automatically:

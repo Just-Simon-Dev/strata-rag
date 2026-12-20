@@ -1,0 +1,12 @@
+# Copy to /etc/caddy/Caddyfile on your VM and replace the domain & password hash.
+# Generate a bcrypt hash with: caddy hash-password --plaintext 'your-strong-password'
+
+strata.yourdomain.com {
+    encode gzip
+
+    basic_auth {
+        admin $2a$14$REPLACE_WITH_BCRYPT_HASH_FROM_CADDY
+    }
+
+    reverse_proxy 127.0.0.1:3000
+}
