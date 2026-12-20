@@ -1,0 +1,1 @@
+"""Strata RAG backend package."""
