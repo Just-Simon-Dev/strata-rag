@@ -60,6 +60,15 @@ docker compose down -v
 - **Minimalistic Web UI**: **Documents + Chunk Inspector**, **Retrieve Playground**, **MCP Tools + Live Logs**, and **Space Settings** with light/dark mode.
 - **Scoped MCP Server (`strata-mcp`)**: Exposes `list_spaces`, `search_space`, `get_document`, `ingest_note`, and `delete_source` with live enable/disable gating from the UI.
 
+## CI/CD (GitHub Actions)
+
+The workflow in [`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml) automatically:
+- Runs backend `pytest` on every push and pull request
+- Rebuilds both `backend` and `frontend` Docker images with Buildx + GHA layer caching
+- Pushes images to **GitHub Container Registry (GHCR)** on pushes to `main` and `v*.*.*` tags using the built-in `GITHUB_TOKEN`:
+  - `ghcr.io/just-simon-dev/strata-rag-backend:latest`
+  - `ghcr.io/just-simon-dev/strata-rag-frontend:latest`
+
 ## Local Development (Optional)
 
 ```bash
