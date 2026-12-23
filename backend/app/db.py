@@ -19,6 +19,7 @@ def utc_now_iso() -> str:
 DEFAULT_MCP_TOOLS = [
     ("search_space", "Hybrid semantic + BM25 retrieval inside an isolated space", 1),
     ("list_spaces", "List available project spaces and document counts", 1),
+    ("create_space", "Create a new isolated project space (unscoped MCP only)", 1),
     ("get_document", "Fetch full source text or chunks by document ID", 1),
     ("ingest_note", "Allow agents to save new notes into a space", 1),
     ("delete_source", "Remove a source and its vectors (destructive)", 0),

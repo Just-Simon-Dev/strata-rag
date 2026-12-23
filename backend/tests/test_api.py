@@ -133,7 +133,24 @@ def test_space_ingest_retrieve_eval_and_archive():
             assert imp_body["imported_sources"] == 1
             assert imp_body["imported_eval_cases"] == 1
 
-            # MCP tool toggle & source deletion
+            # MCP tool toggle & create_space tool check
+            tools_res = client.get("/api/mcp/tools")
+            assert tools_res.status_code == 200
+            tool_names = {t["name"] for t in tools_res.json()["tools"]}
+            assert "create_space" in tool_names
+
+            from app import mcp_server
+
+            created_mcp = mcp_server.create_space.fn(
+                name="agent-created-space",
+                description="Created by MCP agent",
+            ) if hasattr(mcp_server.create_space, "fn") else mcp_server.create_space(
+                name="agent-created-space",
+                description="Created by MCP agent",
+            )
+            assert created_mcp["created"] is True
+            assert created_mcp["space"]["id"] == "agent-created-space"
+
             toggle = client.patch("/api/mcp/tools/delete_source", json={"enabled": True})
             assert toggle.status_code == 200
             assert toggle.json()["enabled"] is True

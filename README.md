@@ -80,7 +80,7 @@ With the stack running locally, copy the ready-made snippet from the **MCP Tools
 }
 ```
 
-To verify in Antigravity, open **Additional Options (`...`) → MCP Servers** and confirm `strata-core-backend` is connected (`list_spaces`, `search_space`, `get_document`, `ingest_note`, `delete_source`). Duplicate the entry with a different `--space <slug>` for each project.
+To verify in Antigravity, open **Additional Options (`...`) → MCP Servers** and confirm `strata-core-backend` (or unscoped `strata`) is connected (`list_spaces`, `create_space`, `search_space`, `get_document`, `ingest_note`, `delete_source`). Duplicate the entry with a different `--space <slug>` for each project, or omit `--space` to let agents work across all spaces.
 
 ### Environment Overrides (Optional)
 
@@ -103,7 +103,7 @@ OLLAMA_URL=http://host.docker.internal:11434
 - **Golden QA Evaluation Tab**: Benchmark each space with `(question → expected source)` pairs and score **Hit@K**, **MRR**, and latency across `hybrid`, `semantic`, and `bm25` modes.
 - **Portable Space Export / Import (`.zip`)**: One-click export of a space's raw documents, tags, chunk settings, and Golden QA cases into a `.zip` archive, and import into an existing or brand-new space.
 - **Isolated Project Spaces & Deduplication**: Per-space Qdrant collections (`space_<slug>`), Markdown heading-aware splitting, PDF page extraction, and SHA-256 deduplication.
-- **Scoped MCP Server (`strata-mcp`)**: Exposes `list_spaces`, `search_space` (with `rerank` & `expand_context`), `get_document`, `ingest_note`, and `delete_source` with live enable/disable gating from the UI.
+- **Scoped MCP Server (`strata-mcp`)**: Exposes `list_spaces`, `create_space` (on unscoped servers), `search_space` (with `rerank` & `expand_context`), `get_document`, `ingest_note`, and `delete_source` with live enable/disable gating from the UI.
 
 ## VM Production Deployment & Automated CD
 

@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import re
 import time
 from typing import Any, Literal
 
 from fastmcp import FastMCP
 
-from app import db, ingest, retrieval
+from app import db, embeddings, ingest, retrieval, vector_store
 
 DEFAULT_SPACE: str | None = None
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-_]{0,62}$")
 
 mcp = FastMCP("Strata RAG")
+
+
+def _normalize_slug(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9-_]+", "-", raw.strip().lower()).strip("-_")
+    if not slug or not SLUG_RE.match(slug):
+        raise ValueError("Invalid space slug (use lowercase letters, digits, '-' or '_').")
+    return slug
 
 
 def _resolve_space(space_id: str | None) -> str:
@@ -55,6 +64,45 @@ def list_spaces() -> list[dict[str, Any]]:
         }
         for s in spaces
     ]
+
+
+@mcp.tool()
+def create_space(
+    name: str,
+    description: str = "",
+    chunk_size: int = 512,
+    chunk_overlap: int = 64,
+) -> dict[str, Any]:
+    """Create a new isolated project space with its own Qdrant collection (unscoped MCP servers only)."""
+    t0 = time.perf_counter()
+    _ensure_enabled("create_space")
+    if DEFAULT_SPACE:
+        raise PermissionError(
+            f"Cannot create spaces when MCP server is scoped strictly to '{DEFAULT_SPACE}'."
+        )
+
+    slug = _normalize_slug(name)
+    safe_chunk_size = max(128, min(int(chunk_size), 2048))
+    safe_overlap = max(0, min(int(chunk_overlap), min(512, safe_chunk_size // 2)))
+
+    existing = db.get_space(slug)
+    if existing:
+        latency = int((time.perf_counter() - t0) * 1000)
+        db.log_mcp_call("create_space", slug, f'already exists "{slug}"', latency)
+        return {"space": existing, "created": False}
+
+    space = db.create_space(
+        slug=slug,
+        name=slug,
+        description=description.strip(),
+        embedding_model=embeddings.active_model_label(),
+        chunk_size=safe_chunk_size,
+        chunk_overlap=safe_overlap,
+    )
+    vector_store.ensure_collection(space["collection_name"])
+    latency = int((time.perf_counter() - t0) * 1000)
+    db.log_mcp_call("create_space", slug, f'created "{slug}"', latency)
+    return {"space": space, "created": True}
 
 
 @mcp.tool()
