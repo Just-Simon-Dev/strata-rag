@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  Brain,
   CheckCircle2,
   Copy,
   Database,
   Download,
+  Edit3,
   FileText,
   FlaskConical,
+  GitBranch,
+  History,
   Layers,
   Moon,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Sparkles,
@@ -28,12 +34,23 @@ import type {
   HealthInfo,
   McpLog,
   McpTool,
+  MemoryItem,
+  MemoryProfileResponse,
+  MemoryType,
   RetrievalResponse,
   Source,
+  SourceVersion,
   Space,
 } from './types';
 
-type Tab = 'documents' | 'retrieve' | 'eval' | 'mcp' | 'settings';
+type Tab = 'documents' | 'memories' | 'retrieve' | 'eval' | 'mcp' | 'settings';
+
+function parseTags(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((t) => t.trim().toLowerCase().replace(/^#/, ''))
+    .filter(Boolean);
+}
 
 export default function App() {
   const [dark, setDark] = useState(false);
@@ -44,18 +61,48 @@ export default function App() {
 
   const [sources, setSources] = useState<Source[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+  const [inspectorMode, setInspectorMode] = useState<'chunks' | 'versions'>('chunks');
   const [chunks, setChunks] = useState<Chunk[]>([]);
+  const [versions, setVersions] = useState<SourceVersion[]>([]);
   const [docFilter, setDocFilter] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
 
+  // Memories tab state (#17)
+  const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [memoryProfile, setMemoryProfile] = useState<MemoryProfileResponse | null>(null);
+  const [showProfileCard, setShowProfileCard] = useState(false);
+  const [memTypeFilter, setMemTypeFilter] = useState<string>('all');
+  const [memTextFilter, setMemTextFilter] = useState('');
+  const [showHistoryMemories, setShowHistoryMemories] = useState(false);
+
+  const [newFact, setNewFact] = useState('');
+  const [newMemType, setNewMemType] = useState<MemoryType>('semantic');
+  const [newMemTags, setNewMemTags] = useState('');
+  const [newMemImportance, setNewMemImportance] = useState(0.7);
+  const [newMemSourceLink, setNewMemSourceLink] = useState('');
+  const [newMemExpiresAt, setNewMemExpiresAt] = useState('');
+
+  const [memoryModal, setMemoryModal] = useState<{
+    mode: 'edit' | 'supersede';
+    item: MemoryItem;
+  } | null>(null);
+  const [modalFactText, setModalFactText] = useState('');
+  const [modalTagsText, setModalTagsText] = useState('');
+  const [modalImportance, setModalImportance] = useState(0.7);
+
+  // Retrieve tab state (#5, #11)
   const [query, setQuery] = useState('How does token refresh and rate limiting work?');
   const [mode, setMode] = useState<'hybrid' | 'semantic' | 'bm25'>('hybrid');
   const [topK, setTopK] = useState(5);
   const [rerank, setRerank] = useState(true);
   const [expandContext, setExpandContext] = useState(false);
+  const [searchAllSpaces, setSearchAllSpaces] = useState(false);
+  const [sinceDate, setSinceDate] = useState('');
+  const [untilDate, setUntilDate] = useState('');
   const [retrievalRes, setRetrievalRes] = useState<RetrievalResponse | null>(null);
   const [searching, setSearching] = useState(false);
 
+  // Golden QA Eval state
   const [evalCases, setEvalCases] = useState<EvalCase[]>([]);
   const [evalQuestion, setEvalQuestion] = useState('');
   const [evalExpectedFile, setEvalExpectedFile] = useState('');
@@ -65,20 +112,24 @@ export default function App() {
   const [evalRun, setEvalRun] = useState<EvalRunResponse | null>(null);
   const [runningEval, setRunningEval] = useState(false);
 
+  // MCP state
   const [mcpTools, setMcpTools] = useState<McpTool[]>([]);
   const [mcpLogs, setMcpLogs] = useState<McpLog[]>([]);
   const [mcpConfigJson, setMcpConfigJson] = useState('');
 
+  // Settings state
   const [chunkSize, setChunkSize] = useState(512);
   const [chunkOverlap, setChunkOverlap] = useState(64);
 
+  // Modals
   const [showNewSpace, setShowNewSpace] = useState(false);
   const [newSpaceName, setNewSpaceName] = useState('');
   const [newSpaceDesc, setNewSpaceDesc] = useState('');
 
   const [showAddSource, setShowAddSource] = useState(false);
   const [noteName, setNoteName] = useState('');
-  const [noteTag, setNoteTag] = useState('notes');
+  const [noteTagsInput, setNoteTagsInput] = useState('notes');
+  const [noteSourceLink, setNoteSourceLink] = useState('');
   const [noteText, setNoteText] = useState('');
 
   const [toast, setToast] = useState<string | null>(null);
@@ -88,7 +139,7 @@ export default function App() {
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(null), 2800);
+    window.setTimeout(() => setToast(null), 3000);
   }, []);
 
   useEffect(() => {
@@ -116,10 +167,32 @@ export default function App() {
     [activeSpaceId],
   );
 
+  const loadMemories = useCallback(
+    async (spaceId: string) => {
+      if (!spaceId) {
+        setMemories([]);
+        setMemoryProfile(null);
+        return;
+      }
+      const [memRes, profRes] = await Promise.all([
+        api.listMemories(spaceId, {
+          memory_type: memTypeFilter,
+          include_superseded: showHistoryMemories,
+          include_archived: showHistoryMemories,
+        }),
+        api.getMemoryProfile(spaceId),
+      ]);
+      setMemories(memRes.memories);
+      setMemoryProfile(profRes);
+    },
+    [memTypeFilter, showHistoryMemories],
+  );
+
   const loadSpaceDetails = useCallback(async (spaceId: string) => {
     if (!spaceId) {
       setSources([]);
       setChunks([]);
+      setVersions([]);
       setEvalCases([]);
       setMcpConfigJson('');
       return;
@@ -156,9 +229,10 @@ export default function App() {
   useEffect(() => {
     if (!activeSpaceId) return;
     loadSpaceDetails(activeSpaceId).catch((e) => notify(e.message));
+    loadMemories(activeSpaceId).catch(() => {});
     setRetrievalRes(null);
     setEvalRun(null);
-  }, [activeSpaceId, loadSpaceDetails, notify]);
+  }, [activeSpaceId, loadSpaceDetails, loadMemories, notify]);
 
   useEffect(() => {
     if (!activeSpace) return;
@@ -169,23 +243,43 @@ export default function App() {
   useEffect(() => {
     if (!activeSpaceId || !selectedSourceId) {
       setChunks([]);
+      setVersions([]);
       return;
     }
-    api
-      .getChunks(activeSpaceId, selectedSourceId)
-      .then((res) => setChunks(res.chunks))
-      .catch(() => setChunks([]));
+    Promise.all([
+      api.getChunks(activeSpaceId, selectedSourceId),
+      api.listVersions(activeSpaceId, selectedSourceId),
+    ])
+      .then(([cRes, vRes]) => {
+        setChunks(cRes.chunks);
+        setVersions(vRes.versions);
+      })
+      .catch(() => {
+        setChunks([]);
+        setVersions([]);
+      });
   }, [activeSpaceId, selectedSourceId]);
 
   const filteredSources = useMemo(() => {
     const q = docFilter.trim().toLowerCase();
     return sources.filter((s) => {
-      const matchText =
-        !q || s.filename.toLowerCase().includes(q) || s.tag.toLowerCase().includes(q);
+      const tagJoin = (s.tags || [s.tag]).join(' ').toLowerCase();
+      const matchText = !q || s.filename.toLowerCase().includes(q) || tagJoin.includes(q);
       const matchType = typeFilter === 'all' || s.source_type === typeFilter;
       return matchText && matchType;
     });
   }, [sources, docFilter, typeFilter]);
+
+  const filteredMemories = useMemo(() => {
+    const q = memTextFilter.trim().toLowerCase();
+    if (!q) return memories;
+    return memories.filter(
+      (m) =>
+        m.fact.toLowerCase().includes(q) ||
+        m.tags.some((t) => t.toLowerCase().includes(q)) ||
+        (m.source_link && m.source_link.toLowerCase().includes(q)),
+    );
+  }, [memories, memTextFilter]);
 
   const totalChunks = useMemo(
     () => sources.reduce((acc, s) => acc + s.chunk_count, 0),
@@ -221,7 +315,7 @@ export default function App() {
 
   async function handleDeleteSpace() {
     if (!activeSpace) return;
-    if (!window.confirm(`Delete space "${activeSpace.name}" and all its vectors?`)) return;
+    if (!window.confirm(`Delete space "${activeSpace.name}" and all its vectors & memories?`)) return;
     try {
       await api.deleteSpace(activeSpace.id);
       notify(`Deleted "${activeSpace.name}"`);
@@ -234,12 +328,18 @@ export default function App() {
   async function handleAddNote() {
     if (!activeSpaceId || !noteText.trim()) return;
     try {
+      const tags = parseTags(noteTagsInput);
+      const metadata: Record<string, unknown> = {};
+      if (noteSourceLink.trim()) metadata.source_link = noteSourceLink.trim();
+
       const res = await api.ingestText(activeSpaceId, {
         filename: noteName.trim() || `note-${Date.now()}.md`,
-        tag: noteTag.trim() || 'notes',
+        tags: tags.length ? tags : ['notes'],
+        metadata,
         text: noteText,
       });
       setNoteName('');
+      setNoteSourceLink('');
       setNoteText('');
       setShowAddSource(false);
       await Promise.all([loadSpaceDetails(activeSpaceId), loadSpaces(activeSpaceId)]);
@@ -249,6 +349,23 @@ export default function App() {
           ? 'Unchanged document skipped (SHA-256 match)'
           : `Indexed "${res.source.filename}"`,
       );
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
+  async function handleRollbackVersion(versionId: string) {
+    if (!activeSpaceId || !selectedSourceId) return;
+    try {
+      const res = await api.rollbackVersion(activeSpaceId, selectedSourceId, versionId);
+      const [cRes, vRes] = await Promise.all([
+        api.getChunks(activeSpaceId, selectedSourceId),
+        api.listVersions(activeSpaceId, selectedSourceId),
+      ]);
+      setChunks(cRes.chunks);
+      setVersions(vRes.versions);
+      await loadSpaceDetails(activeSpaceId);
+      notify(`Restored version #${res.restored_version}`);
     } catch (e) {
       notify((e as Error).message);
     }
@@ -283,16 +400,120 @@ export default function App() {
     }
   }
 
+  async function handleRememberFact(onDuplicate: 'warn' | 'supersede' | 'allow' = 'warn') {
+    if (!activeSpaceId || !newFact.trim()) return;
+    try {
+      const res = await api.remember(activeSpaceId, {
+        fact: newFact.trim(),
+        memory_type: newMemType,
+        tags: parseTags(newMemTags),
+        importance: newMemImportance,
+        source_link: newMemSourceLink.trim() || undefined,
+        expires_at: newMemExpiresAt || undefined,
+        on_duplicate: onDuplicate,
+      });
+
+      if (res.status === 'potential_duplicate' && res.similar_memories?.length) {
+        const top = res.similar_memories[0];
+        const replaceIt = window.confirm(
+          `Similar memory already exists (${Math.round(top.similarity * 100)}% match):\n\n"${top.fact}"\n\nClick OK to supersede the old memory with your new fact (keeping history), or Cancel to keep as-is.`,
+        );
+        if (replaceIt) {
+          await handleRememberFact('supersede');
+        }
+        return;
+      }
+
+      setNewFact('');
+      setNewMemSourceLink('');
+      setNewMemExpiresAt('');
+      await Promise.all([loadMemories(activeSpaceId), loadSpaces(activeSpaceId)]);
+      notify(
+        res.status === 'exact_duplicate'
+          ? 'Exact fact already stored'
+          : res.status === 'superseded'
+            ? 'Superseded previous fact with history'
+            : 'Saved memory fact',
+      );
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
+  async function handleSubmitMemoryModal() {
+    if (!activeSpaceId || !memoryModal || !modalFactText.trim()) return;
+    try {
+      if (memoryModal.mode === 'edit') {
+        await api.updateMemory(activeSpaceId, memoryModal.item.id, {
+          fact: modalFactText.trim(),
+          tags: parseTags(modalTagsText),
+          importance: modalImportance,
+        });
+        notify('Updated memory');
+      } else {
+        await api.supersedeMemory(activeSpaceId, memoryModal.item.id, {
+          new_fact: modalFactText.trim(),
+          tags: parseTags(modalTagsText),
+          importance: modalImportance,
+        });
+        notify('Superseded memory (history preserved)');
+      }
+      setMemoryModal(null);
+      await Promise.all([loadMemories(activeSpaceId), loadSpaces(activeSpaceId)]);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
+  async function handleToggleArchiveMemory(item: MemoryItem) {
+    if (!activeSpaceId) return;
+    try {
+      await api.updateMemory(activeSpaceId, item.id, { archived: !item.archived });
+      await Promise.all([loadMemories(activeSpaceId), loadSpaces(activeSpaceId)]);
+      notify(item.archived ? 'Restored memory' : 'Archived memory');
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
+  async function handleHardDeleteMemory(item: MemoryItem) {
+    if (!activeSpaceId) return;
+    if (!window.confirm('Permanently delete this memory fact?')) return;
+    try {
+      await api.forgetMemory(activeSpaceId, item.id, true);
+      await Promise.all([loadMemories(activeSpaceId), loadSpaces(activeSpaceId)]);
+      notify('Deleted memory');
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
+  async function handleConsolidate() {
+    if (!activeSpaceId) return;
+    try {
+      const res = await api.consolidateMemories(activeSpaceId, 30);
+      await Promise.all([loadMemories(activeSpaceId), loadSpaces(activeSpaceId)]);
+      notify(
+        `Consolidated: ${res.duplicates_merged} dup(s), ${res.expired_archived} expired, ${res.episodes_consolidated} old episode(s)`,
+      );
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
   async function handleRetrieve() {
     if (!activeSpaceId || !query.trim()) return;
     setSearching(true);
     try {
       const res = await api.retrieve(activeSpaceId, {
         query,
+        spaces: searchAllSpaces ? spaces.map((s) => s.id) : undefined,
         mode,
         top_k: topK,
         rerank,
         expand_context: expandContext,
+        since: sinceDate || undefined,
+        until: untilDate || undefined,
       });
       setRetrievalRes(res);
     } catch (e) {
@@ -354,9 +575,9 @@ export default function App() {
     try {
       const res = await api.importSpaceZip(file, targetSpace);
       await loadSpaces(res.space.id);
-      await loadSpaceDetails(res.space.id);
+      await Promise.all([loadSpaceDetails(res.space.id), loadMemories(res.space.id)]);
       notify(
-        `Imported ${res.imported_sources} source(s) & ${res.imported_eval_cases} eval case(s) into "${res.space.name}"`,
+        `Imported ${res.imported_sources} doc(s), ${res.imported_memories ?? 0} mem(s) into "${res.space.name}"`,
       );
     } catch (e) {
       notify((e as Error).message);
@@ -374,8 +595,24 @@ export default function App() {
 
   async function handleToggleTool(tool: McpTool) {
     try {
-      await api.toggleMcpTool(tool.name, !tool.enabled);
+      await api.updateMcpTool(tool.name, { enabled: !tool.enabled });
       await loadMcp();
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
+  async function handleAllowedSpacesBlur(tool: McpTool, rawValue: string) {
+    const parsed = parseTags(rawValue);
+    if (parsed.join(',') === (tool.allowed_spaces || []).join(',')) return;
+    try {
+      await api.updateMcpTool(tool.name, { allowed_spaces: parsed });
+      await loadMcp();
+      notify(
+        parsed.length
+          ? `Restricted ${tool.name} to: ${parsed.join(', ')}`
+          : `${tool.name} allowed in all spaces`,
+      );
     } catch (e) {
       notify((e as Error).message);
     }
@@ -389,8 +626,12 @@ export default function App() {
         chunk_overlap: chunkOverlap,
       });
       const res = await api.reindex(activeSpaceId);
-      await Promise.all([loadSpaceDetails(activeSpaceId), loadSpaces(activeSpaceId)]);
-      notify(`Re-indexed ${res.sources} source(s) → ${res.chunks} chunks`);
+      await Promise.all([
+        loadSpaceDetails(activeSpaceId),
+        loadMemories(activeSpaceId),
+        loadSpaces(activeSpaceId),
+      ]);
+      notify(`Re-indexed ${res.sources} doc(s) → ${res.chunks} chunks & ${res.memories ?? 0} mem(s)`);
     } catch (e) {
       notify((e as Error).message);
     }
@@ -404,7 +645,6 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen w-full" style={{ background: 'var(--bg)', color: 'var(--fg)' }}>
-      {/* Hidden input for sidebar space .zip import */}
       <input
         ref={importNewZipRef}
         type="file"
@@ -496,7 +736,9 @@ export default function App() {
                     />
                     <span className="truncate font-medium">{s.name}</span>
                   </span>
-                  <span className="font-mono">{s.source_count}</span>
+                  <span className="font-mono text-[11px]" title="Documents / Active Memories">
+                    {s.source_count}d · {s.memory_count ?? 0}m
+                  </span>
                 </button>
               );
             })}
@@ -504,6 +746,13 @@ export default function App() {
 
           <div className="mt-6 pt-4 border-t" style={{ borderColor: 'var(--border)' }}>
             <div className="space-y-1 text-xs">
+              <button
+                onClick={() => setActiveTab('memories')}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md transition"
+                style={{ color: 'var(--muted)' }}
+              >
+                <Brain className="w-3.5 h-3.5" /> Long-Term Memories
+              </button>
               <button
                 onClick={() => setActiveTab('retrieve')}
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md transition"
@@ -549,7 +798,7 @@ export default function App() {
                 className="w-2 h-2 rounded-full"
                 style={{ background: health ? 'var(--success)' : 'var(--warning)' }}
               />
-              {health ? 'API Online' : 'Connecting…'}
+              {health ? `Strata v${health.version ?? '0.3'}` : 'Connecting…'}
             </span>
             <Database className="w-3.5 h-3.5" style={{ color: 'var(--muted)' }} />
           </div>
@@ -585,7 +834,7 @@ export default function App() {
                 )}
               </div>
               <p className="text-xs mt-1" style={{ color: 'var(--muted)' }}>
-                {activeSpace?.description || 'Isolated project knowledge space with hybrid retrieval.'}
+                {activeSpace?.description || 'Isolated project knowledge & long-term memory space.'}
               </p>
             </div>
 
@@ -595,7 +844,7 @@ export default function App() {
                 disabled={!activeSpace}
                 className="px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 hover:opacity-80 transition disabled:opacity-40"
                 style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
-                title="Download space as portable .zip"
+                title="Download space docs, memories & evals as portable .zip"
               >
                 <Download className="w-3.5 h-3.5" /> Export
               </button>
@@ -612,41 +861,46 @@ export default function App() {
                 className="px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 hover:opacity-90 transition disabled:opacity-40"
                 style={{ background: 'var(--primary)', color: 'var(--primary-fg)' }}
               >
-                <Plus className="w-3.5 h-3.5" /> Add source
+                <Plus className="w-3.5 h-3.5" /> Add note
               </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-6 mt-5 -mb-px text-xs font-medium">
-            {(['documents', 'retrieve', 'eval', 'mcp', 'settings'] as Tab[]).map((tab) => {
-              const active = activeTab === tab;
-              const label =
-                tab === 'documents'
-                  ? `Documents (${sources.length})`
-                  : tab === 'retrieve'
-                    ? 'Retrieve'
-                    : tab === 'eval'
-                      ? `Evaluation (${evalCases.length})`
-                      : tab === 'mcp'
-                        ? 'MCP Tools'
-                        : 'Space Settings';
-              return (
-                <button
-                  key={tab}
-                  onClick={() => {
-                    setActiveTab(tab);
-                    if (tab === 'mcp') loadMcp();
-                  }}
-                  className="pb-2.5 border-b-2 transition"
-                  style={{
-                    borderBottomColor: active ? 'var(--primary)' : 'transparent',
-                    color: active ? 'var(--fg)' : 'var(--muted)',
-                  }}
-                >
-                  {label}
-                </button>
-              );
-            })}
+          <div className="flex items-center gap-6 mt-5 -mb-px text-xs font-medium overflow-x-auto">
+            {(['documents', 'memories', 'retrieve', 'eval', 'mcp', 'settings'] as Tab[]).map(
+              (tab) => {
+                const active = activeTab === tab;
+                const label =
+                  tab === 'documents'
+                    ? `Documents (${sources.length})`
+                    : tab === 'memories'
+                      ? `Memories (${memoryProfile?.total_active_memories ?? activeSpace?.memory_count ?? 0})`
+                      : tab === 'retrieve'
+                        ? 'Retrieve'
+                        : tab === 'eval'
+                          ? `Evaluation (${evalCases.length})`
+                          : tab === 'mcp'
+                            ? 'MCP Tools'
+                            : 'Space Settings';
+                return (
+                  <button
+                    key={tab}
+                    onClick={() => {
+                      setActiveTab(tab);
+                      if (tab === 'mcp') loadMcp();
+                      if (tab === 'memories' && activeSpaceId) loadMemories(activeSpaceId);
+                    }}
+                    className="pb-2.5 border-b-2 transition whitespace-nowrap"
+                    style={{
+                      borderBottomColor: active ? 'var(--primary)' : 'transparent',
+                      color: active ? 'var(--fg)' : 'var(--muted)',
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              },
+            )}
           </div>
         </header>
 
@@ -658,7 +912,7 @@ export default function App() {
                 {[
                   ['Sources', sources.length],
                   ['Chunks', totalChunks],
-                  ['Reranker', health?.reranker_model?.split('/').pop() ?? 'Cross-Encoder'],
+                  ['Active Memories', memoryProfile?.total_active_memories ?? 0],
                   ['Collection', activeSpace?.collection_name ?? '—'],
                 ].map(([label, value]) => (
                   <div
@@ -685,7 +939,7 @@ export default function App() {
                       <input
                         value={docFilter}
                         onChange={(e) => setDocFilter(e.target.value)}
-                        placeholder="Filter by filename or tag..."
+                        placeholder="Filter by filename or #tag..."
                         className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border outline-none"
                         style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
                       />
@@ -714,8 +968,8 @@ export default function App() {
                           className="border-b"
                           style={{ borderColor: 'var(--card-border)', color: 'var(--muted)' }}
                         >
-                          <th className="py-2.5 px-4 font-medium">Source</th>
-                          <th className="py-2.5 px-3 font-medium">Type</th>
+                          <th className="py-2.5 px-4 font-medium">Source & Tags</th>
+                          <th className="py-2.5 px-3 font-medium">Updated</th>
                           <th className="py-2.5 px-3 font-medium text-right">Chunks</th>
                           <th className="py-2.5 px-4 font-medium text-right">Action</th>
                         </tr>
@@ -734,6 +988,7 @@ export default function App() {
                         ) : (
                           filteredSources.map((src) => {
                             const selected = src.id === selectedSourceId;
+                            const tagList = src.tags?.length ? src.tags : [src.tag];
                             return (
                               <tr
                                 key={src.id}
@@ -748,25 +1003,31 @@ export default function App() {
                                   <div className="font-medium flex items-center gap-2">
                                     <FileText className="w-3.5 h-3.5" style={{ color: 'var(--muted)' }} />
                                     <span>{src.filename}</span>
+                                    <span
+                                      className="px-1.5 py-0.5 rounded border font-mono text-[10px]"
+                                      style={{
+                                        background: 'var(--bg)',
+                                        borderColor: 'var(--border)',
+                                        color: 'var(--muted)',
+                                      }}
+                                    >
+                                      {src.source_type}
+                                    </span>
                                   </div>
-                                  <span
-                                    className="font-mono ml-5"
-                                    style={{ color: 'var(--muted)' }}
-                                  >
-                                    #{src.tag}
-                                  </span>
+                                  <div className="flex flex-wrap gap-1.5 ml-5 mt-0.5">
+                                    {tagList.map((t) => (
+                                      <span
+                                        key={t}
+                                        className="font-mono"
+                                        style={{ color: 'var(--muted)' }}
+                                      >
+                                        #{t}
+                                      </span>
+                                    ))}
+                                  </div>
                                 </td>
-                                <td className="py-2.5 px-3">
-                                  <span
-                                    className="px-1.5 py-0.5 rounded border font-mono"
-                                    style={{
-                                      background: 'var(--bg)',
-                                      borderColor: 'var(--border)',
-                                      color: 'var(--muted)',
-                                    }}
-                                  >
-                                    {src.source_type}
-                                  </span>
+                                <td className="py-2.5 px-3 font-mono" style={{ color: 'var(--muted)' }}>
+                                  {src.updated_at ? src.updated_at.slice(0, 10) : '—'}
                                 </td>
                                 <td className="py-2.5 px-3 text-right font-mono">{src.chunk_count}</td>
                                 <td className="py-2.5 px-4 text-right">
@@ -822,7 +1083,7 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Chunk Inspector */}
+                {/* Chunk & Version History Inspector (#16) */}
                 <div
                   className="lg:col-span-4 rounded-xl border p-4 space-y-3"
                   style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
@@ -831,43 +1092,390 @@ export default function App() {
                     className="flex items-center justify-between border-b pb-2.5 text-xs"
                     style={{ borderColor: 'var(--card-border)' }}
                   >
-                    <span className="font-semibold">Chunk Inspector</span>
-                    <span className="font-mono" style={{ color: 'var(--muted)' }}>
-                      {chunks.length} chunk{chunks.length === 1 ? '' : 's'}
-                    </span>
+                    <div className="inline-flex rounded-lg border p-0.5" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                      <button
+                        onClick={() => setInspectorMode('chunks')}
+                        className="px-2.5 py-1 rounded-md font-medium"
+                        style={{
+                          background: inspectorMode === 'chunks' ? 'var(--card)' : 'transparent',
+                          color: inspectorMode === 'chunks' ? 'var(--fg)' : 'var(--muted)',
+                        }}
+                      >
+                        Chunks ({chunks.length})
+                      </button>
+                      <button
+                        onClick={() => setInspectorMode('versions')}
+                        className="px-2.5 py-1 rounded-md font-medium flex items-center gap-1"
+                        style={{
+                          background: inspectorMode === 'versions' ? 'var(--card)' : 'transparent',
+                          color: inspectorMode === 'versions' ? 'var(--fg)' : 'var(--muted)',
+                        }}
+                      >
+                        <History className="w-3 h-3" /> History ({versions.length})
+                      </button>
+                    </div>
                   </div>
-                  <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
-                    {chunks.length === 0 ? (
-                      <p className="text-xs" style={{ color: 'var(--muted)' }}>
-                        Select a source to inspect its extracted chunks.
-                      </p>
-                    ) : (
-                      chunks.map((c) => (
-                        <div
-                          key={c.id}
-                          className="p-3 rounded-lg border text-xs space-y-1.5"
-                          style={{ background: 'var(--bg)', borderColor: 'var(--card-border)' }}
-                        >
+
+                  {inspectorMode === 'chunks' ? (
+                    <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                      {chunks.length === 0 ? (
+                        <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                          Select a source to inspect its extracted chunks.
+                        </p>
+                      ) : (
+                        chunks.map((c) => (
                           <div
-                            className="flex items-center justify-between font-mono"
-                            style={{ color: 'var(--muted)' }}
+                            key={c.id}
+                            className="p-3 rounded-lg border text-xs space-y-1.5"
+                            style={{ background: 'var(--bg)', borderColor: 'var(--card-border)' }}
                           >
-                            <span>chunk #{c.chunk_index + 1}</span>
-                            <span>~{c.token_estimate} tok</span>
+                            <div
+                              className="flex items-center justify-between font-mono"
+                              style={{ color: 'var(--muted)' }}
+                            >
+                              <span>chunk #{c.chunk_index + 1}</span>
+                              <span>~{c.token_estimate} tok</span>
+                            </div>
+                            <div className="font-mono whitespace-pre-wrap leading-relaxed">
+                              {c.content}
+                            </div>
                           </div>
-                          <div className="font-mono whitespace-pre-wrap leading-relaxed">
-                            {c.content}
+                        ))
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1 text-xs">
+                      {versions.length === 0 ? (
+                        <p style={{ color: 'var(--muted)' }}>
+                          No prior edits yet. Partial updates (<span className="font-mono">append_to_note</span> /{' '}
+                          <span className="font-mono">update_section</span>) and note overwrites snapshot versions
+                          automatically.
+                        </p>
+                      ) : (
+                        versions.map((v) => (
+                          <div
+                            key={v.id}
+                            className="p-3 rounded-lg border space-y-1.5"
+                            style={{ background: 'var(--bg)', borderColor: 'var(--card-border)' }}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-mono font-semibold">v{v.version_num}</span>
+                              <button
+                                onClick={() => handleRollbackVersion(v.id)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border hover:opacity-80 font-medium"
+                                style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+                              >
+                                <RotateCcw className="w-3 h-3" /> Rollback
+                              </button>
+                            </div>
+                            <div style={{ color: 'var(--muted)' }}>{v.change_summary}</div>
+                            <div className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+                              {new Date(v.created_at).toLocaleString()} · {v.char_length} chars
+                            </div>
                           </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
+                        ))
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
           )}
 
-          {/* RETRIEVE TAB */}
+          {/* MEMORIES TAB (#6–#10, #12–#15, #17, #18) */}
+          {activeTab === 'memories' && (
+            <div className="space-y-5">
+              {/* Top Stats & Profile Briefing Toggle */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {[
+                  ['Active Facts', memoryProfile?.total_active_memories ?? 0],
+                  ['Profile Facts', memoryProfile?.profile_count ?? 0],
+                  ['Core & Procedural', memoryProfile?.core_count ?? 0],
+                  ['Recent Episodes', memoryProfile?.recent_episodes_count ?? 0],
+                ].map(([label, value]) => (
+                  <div
+                    key={String(label)}
+                    className="p-3.5 rounded-xl border"
+                    style={{ background: 'var(--card)', borderColor: 'var(--card-border)' }}
+                  >
+                    <div className="text-xs" style={{ color: 'var(--muted)' }}>
+                      {label}
+                    </div>
+                    <div className="text-base font-semibold mt-0.5 font-mono tabular-nums">
+                      {value}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Remember New Fact Composer */}
+              <div
+                className="rounded-xl border p-4 space-y-3"
+                style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+              >
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    value={newFact}
+                    onChange={(e) => setNewFact(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleRememberFact('warn')}
+                    placeholder="Remember an atomic fact, preference, lesson, or episode..."
+                    className="flex-1 px-3 py-2 text-xs rounded-lg border outline-none"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  />
+                  <select
+                    value={newMemType}
+                    onChange={(e) => setNewMemType(e.target.value as MemoryType)}
+                    className="px-2.5 py-2 text-xs rounded-lg border font-mono outline-none"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  >
+                    <option value="semantic">semantic</option>
+                    <option value="procedural">procedural</option>
+                    <option value="episodic">episodic</option>
+                    <option value="profile">profile</option>
+                  </select>
+                  <button
+                    onClick={() => handleRememberFact('warn')}
+                    disabled={!newFact.trim() || !activeSpace}
+                    className="px-4 py-2 rounded-lg text-xs font-medium shrink-0 disabled:opacity-40"
+                    style={{ background: 'var(--primary)', color: 'var(--primary-fg)' }}
+                  >
+                    + Remember
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+                  <input
+                    value={newMemTags}
+                    onChange={(e) => setNewMemTags(e.target.value)}
+                    placeholder="tags: lesson, powershell"
+                    className="px-2.5 py-1.5 rounded-lg border font-mono outline-none"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  />
+                  <input
+                    value={newMemSourceLink}
+                    onChange={(e) => setNewMemSourceLink(e.target.value)}
+                    placeholder="source: conversation://..."
+                    className="px-2.5 py-1.5 rounded-lg border font-mono outline-none"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  />
+                  <label
+                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--muted)' }}
+                  >
+                    <span>Importance</span>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={1.0}
+                      step={0.1}
+                      value={newMemImportance}
+                      onChange={(e) => setNewMemImportance(Number(e.target.value))}
+                      className="flex-1"
+                    />
+                    <span className="font-mono" style={{ color: 'var(--fg)' }}>
+                      {newMemImportance.toFixed(1)}
+                    </span>
+                  </label>
+                  <input
+                    type="date"
+                    value={newMemExpiresAt}
+                    onChange={(e) => setNewMemExpiresAt(e.target.value)}
+                    title="Optional expiry date (TTL)"
+                    className="px-2.5 py-1.5 rounded-lg border font-mono outline-none"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--muted)' }}
+                  />
+                </div>
+              </div>
+
+              {/* Filter Bar & Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    className="inline-flex rounded-lg border p-0.5"
+                    style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+                  >
+                    {(['all', 'profile', 'semantic', 'procedural', 'episodic'] as const).map((t) => (
+                      <button
+                        key={t}
+                        onClick={() => setMemTypeFilter(t)}
+                        className="px-2.5 py-1 rounded-md capitalize font-medium"
+                        style={{
+                          background: memTypeFilter === t ? 'var(--bg)' : 'transparent',
+                          color: memTypeFilter === t ? 'var(--fg)' : 'var(--muted)',
+                        }}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    value={memTextFilter}
+                    onChange={(e) => setMemTextFilter(e.target.value)}
+                    placeholder="Filter memories..."
+                    className="px-3 py-1.5 rounded-lg border outline-none"
+                    style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <label
+                    className="flex items-center gap-1.5 cursor-pointer"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={showHistoryMemories}
+                      onChange={(e) => setShowHistoryMemories(e.target.checked)}
+                    />
+                    <span>Show superseded & archived</span>
+                  </label>
+                  <button
+                    onClick={() => setShowProfileCard((v) => !v)}
+                    className="px-2.5 py-1.5 rounded-lg border font-medium"
+                    style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+                  >
+                    {showProfileCard ? 'Hide Profile' : 'Preview get_profile()'}
+                  </button>
+                  <button
+                    onClick={handleConsolidate}
+                    className="px-2.5 py-1.5 rounded-lg border font-medium flex items-center gap-1"
+                    style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+                    title="Expire TTL facts, merge near-duplicates, and summarize 30d+ episodes"
+                  >
+                    <RefreshCw className="w-3 h-3" /> Consolidate
+                  </button>
+                </div>
+              </div>
+
+              {showProfileCard && memoryProfile && (
+                <div
+                  className="rounded-xl border p-4 space-y-2"
+                  style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+                >
+                  <div className="text-xs font-semibold">
+                    Session Briefing (<span className="font-mono">get_profile</span> output)
+                  </div>
+                  <pre
+                    className="text-xs font-mono whitespace-pre-wrap leading-relaxed p-3 rounded-lg border"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--card-border)', color: 'var(--muted)' }}
+                  >
+                    {memoryProfile.summary_markdown}
+                  </pre>
+                </div>
+              )}
+
+              {/* Memory Cards */}
+              <div className="space-y-2.5">
+                {filteredMemories.length === 0 ? (
+                  <div
+                    className="rounded-xl border py-10 text-center text-xs"
+                    style={{ background: 'var(--card)', borderColor: 'var(--border)', color: 'var(--muted)' }}
+                  >
+                    No memories stored in this view yet. Add one above or call <span className="font-mono">remember()</span> via MCP.
+                  </div>
+                ) : (
+                  filteredMemories.map((m) => {
+                    const inactive = Boolean(m.superseded_by || m.archived);
+                    return (
+                      <div
+                        key={m.id}
+                        className="p-4 rounded-xl border space-y-2 transition"
+                        style={{
+                          background: 'var(--card)',
+                          borderColor: 'var(--border)',
+                          opacity: inactive ? 0.65 : 1,
+                        }}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <p className="text-xs leading-relaxed font-medium">{m.fact}</p>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {!m.superseded_by && (
+                              <>
+                                <button
+                                  onClick={() => {
+                                    setMemoryModal({ mode: 'supersede', item: m });
+                                    setModalFactText(m.fact);
+                                    setModalTagsText(m.tags.join(', '));
+                                    setModalImportance(m.importance);
+                                  }}
+                                  className="p-1.5 rounded border hover:opacity-80"
+                                  style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                                  title="Supersede with new fact (keeps history)"
+                                >
+                                  <GitBranch className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  onClick={() => {
+                                    setMemoryModal({ mode: 'edit', item: m });
+                                    setModalFactText(m.fact);
+                                    setModalTagsText(m.tags.join(', '));
+                                    setModalImportance(m.importance);
+                                  }}
+                                  className="p-1.5 rounded border hover:opacity-80"
+                                  style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                                  title="Edit in place"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                            <button
+                              onClick={() => handleToggleArchiveMemory(m)}
+                              className="p-1.5 rounded border hover:opacity-80"
+                              style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                              title={m.archived ? 'Restore archived memory' : 'Archive (soft-delete)'}
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => handleHardDeleteMemory(m)}
+                              className="p-1.5 rounded border hover:opacity-80"
+                              style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--danger)' }}
+                              title="Hard delete"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div
+                          className="flex flex-wrap items-center gap-2 text-[11px] font-mono"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          <span
+                            className="px-1.5 py-0.5 rounded border"
+                            style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--fg)' }}
+                          >
+                            {m.memory_type}
+                          </span>
+                          <span>imp:{m.importance.toFixed(2)}</span>
+                          {m.tags.map((t) => (
+                            <span key={t}>#{t}</span>
+                          ))}
+                          <span>· {m.updated_at.slice(0, 10)}</span>
+                          {m.expires_at && <span>· expires {m.expires_at.slice(0, 10)}</span>}
+                          {m.source_link && (
+                            <span className="truncate max-w-xs" style={{ color: 'var(--accent)' }}>
+                              · {m.source_link}
+                            </span>
+                          )}
+                          {m.supersedes_id && <span>· supersedes {m.supersedes_id.slice(0, 8)}</span>}
+                          {m.superseded_by && (
+                            <span style={{ color: 'var(--warning)' }}>
+                              · superseded by {m.superseded_by.slice(0, 8)}
+                            </span>
+                          )}
+                          {m.archived && <span style={{ color: 'var(--warning)' }}>· archived</span>}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* RETRIEVE TAB (#5, #11) */}
           {activeTab === 'retrieve' && (
             <div className="space-y-5">
               <div
@@ -894,8 +1502,7 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span style={{ color: 'var(--muted)' }}>Mode:</span>
+                  <div className="flex flex-wrap items-center gap-3">
                     <div
                       className="inline-flex rounded-lg border p-0.5"
                       style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
@@ -914,8 +1521,36 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+
+                    <div className="flex items-center gap-1.5" style={{ color: 'var(--muted)' }}>
+                      <span>Since</span>
+                      <input
+                        type="date"
+                        value={sinceDate}
+                        onChange={(e) => setSinceDate(e.target.value)}
+                        className="px-2 py-0.5 rounded border font-mono"
+                        style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--fg)' }}
+                      />
+                      <span>Until</span>
+                      <input
+                        type="date"
+                        value={untilDate}
+                        onChange={(e) => setUntilDate(e.target.value)}
+                        className="px-2 py-0.5 rounded border font-mono"
+                        style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--fg)' }}
+                      />
+                    </div>
                   </div>
+
                   <div className="flex flex-wrap items-center gap-4" style={{ color: 'var(--muted)' }}>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={searchAllSpaces}
+                        onChange={(e) => setSearchAllSpaces(e.target.checked)}
+                      />
+                      <span>All spaces</span>
+                    </label>
                     <label className="flex items-center gap-1.5 cursor-pointer">
                       <input
                         type="checkbox"
@@ -966,7 +1601,7 @@ export default function App() {
                 )}
                 {retrievalRes?.results.map((hit, i) => (
                   <div
-                    key={hit.chunk_id}
+                    key={`${hit.space_id}-${hit.chunk_id}`}
                     className="p-4 rounded-xl border space-y-2"
                     style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
                   >
@@ -975,6 +1610,18 @@ export default function App() {
                         <span className="font-mono" style={{ color: 'var(--muted)' }}>
                           #{i + 1}
                         </span>
+                        {hit.space_id && (searchAllSpaces || hit.space_id !== activeSpaceId) && (
+                          <span
+                            className="px-1.5 py-0.5 rounded border font-mono"
+                            style={{
+                              background: 'var(--bg)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--fg)',
+                            }}
+                          >
+                            {hit.space_id}
+                          </span>
+                        )}
                         <span className="font-semibold truncate">{hit.filename}</span>
                         <span
                           className="px-1.5 py-0.5 rounded border font-mono"
@@ -986,6 +1633,16 @@ export default function App() {
                         >
                           {hit.match_type ?? hit.source_type}
                         </span>
+                        {hit.tags?.map((t) => (
+                          <span key={t} className="font-mono" style={{ color: 'var(--muted)' }}>
+                            #{t}
+                          </span>
+                        ))}
+                        {hit.updated_at && (
+                          <span className="font-mono" style={{ color: 'var(--muted)' }}>
+                            · {hit.updated_at.slice(0, 10)}
+                          </span>
+                        )}
                         {hit.reranked && (
                           <span
                             className="px-1.5 py-0.5 rounded border font-mono"
@@ -1042,7 +1699,6 @@ export default function App() {
           {/* GOLDEN QA EVALUATION TAB */}
           {activeTab === 'eval' && (
             <div className="space-y-5">
-              {/* Metrics Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 {[
                   [
@@ -1068,7 +1724,6 @@ export default function App() {
                 ))}
               </div>
 
-              {/* Run Controls + Add Case */}
               <div
                 className="rounded-xl border p-4 space-y-4"
                 style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
@@ -1134,7 +1789,6 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Add Golden QA Pair */}
                 <div
                   className="pt-3 border-t flex flex-col sm:flex-row gap-2 text-xs"
                   style={{ borderColor: 'var(--card-border)' }}
@@ -1180,7 +1834,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Golden QA Table */}
               <div
                 className="rounded-xl border overflow-hidden"
                 style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
@@ -1272,52 +1925,66 @@ export default function App() {
             </div>
           )}
 
-          {/* MCP TOOLS TAB */}
+          {/* MCP TOOLS TAB (#15 space-restricted permissions) */}
           {activeTab === 'mcp' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               <div
-                className="lg:col-span-5 rounded-xl border overflow-hidden"
+                className="lg:col-span-6 rounded-xl border overflow-hidden"
                 style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
               >
                 <div
                   className="px-4 py-3 border-b flex items-center justify-between text-xs"
                   style={{ borderColor: 'var(--card-border)' }}
                 >
-                  <span className="font-semibold">Exposed MCP Tools</span>
-                  <span style={{ color: 'var(--muted)' }}>Live gating</span>
+                  <span className="font-semibold">Exposed MCP Tools ({mcpTools.length})</span>
+                  <span style={{ color: 'var(--muted)' }}>Toggle & optional space allowlist</span>
                 </div>
-                <div>
+                <div className="max-h-[560px] overflow-y-auto">
                   {mcpTools.map((tool) => (
                     <div
                       key={tool.name}
-                      className="px-4 py-3 border-t flex items-center justify-between gap-3"
+                      className="px-4 py-3 border-t space-y-2"
                       style={{ borderColor: 'var(--card-border)' }}
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-mono font-semibold">{tool.name}</div>
-                        <div className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
-                          {tool.description}
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-mono font-semibold">{tool.name}</div>
+                          <div className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+                            {tool.description}
+                          </div>
                         </div>
+                        <button
+                          onClick={() => handleToggleTool(tool)}
+                          className="w-8 h-4 rounded-full p-0.5 transition shrink-0 flex items-center"
+                          style={{
+                            background: tool.enabled ? 'var(--primary)' : 'var(--border)',
+                            justifyContent: tool.enabled ? 'flex-end' : 'flex-start',
+                          }}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-full block"
+                            style={{ background: 'var(--card)' }}
+                          />
+                        </button>
                       </div>
-                      <button
-                        onClick={() => handleToggleTool(tool)}
-                        className="w-8 h-4 rounded-full p-0.5 transition shrink-0 flex items-center"
-                        style={{
-                          background: tool.enabled ? 'var(--primary)' : 'var(--border)',
-                          justifyContent: tool.enabled ? 'flex-end' : 'flex-start',
-                        }}
-                      >
-                        <span
-                          className="w-3 h-3 rounded-full block"
-                          style={{ background: 'var(--card)' }}
-                        />
-                      </button>
+                      {tool.enabled && (
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <span style={{ color: 'var(--muted)' }}>Allowed spaces:</span>
+                          <input
+                            defaultValue={(tool.allowed_spaces || []).join(', ')}
+                            onBlur={(e) => handleAllowedSpacesBlur(tool, e.target.value)}
+                            placeholder="all spaces (or e.g. memory)"
+                            className="flex-1 px-2 py-1 rounded border font-mono outline-none"
+                            style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                          />
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
               </div>
 
-              <div className="lg:col-span-7 space-y-4">
+              <div className="lg:col-span-6 space-y-4">
                 <div
                   className="rounded-xl border overflow-hidden"
                   style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
@@ -1357,7 +2024,7 @@ export default function App() {
                       <RefreshCw className="w-3 h-3" /> Refresh
                     </button>
                   </div>
-                  <div className="text-xs font-mono divide-y" style={{ borderColor: 'var(--card-border)' }}>
+                  <div className="text-xs font-mono divide-y max-h-72 overflow-y-auto" style={{ borderColor: 'var(--card-border)' }}>
                     {mcpLogs.length === 0 ? (
                       <div className="px-4 py-6 text-center" style={{ color: 'var(--muted)' }}>
                         No MCP calls logged yet. Connect an agent using the snippet above.
@@ -1466,7 +2133,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Space Export / Import Card */}
               <div
                 className="rounded-xl border p-5 space-y-3"
                 style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
@@ -1478,9 +2144,8 @@ export default function App() {
                   Space Export & Import (.zip)
                 </h2>
                 <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
-                  Export packages all raw documents, tags, chunk settings, and Golden QA cases into a
-                  portable <span className="font-mono">.zip</span> archive. Import merges an archive
-                  into this space or creates a new space.
+                  Export packages all raw documents, multi-tags, metadata, atomic memories, and Golden
+                  QA cases into a portable <span className="font-mono">.zip</span> archive.
                 </p>
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
@@ -1511,6 +2176,79 @@ export default function App() {
         </div>
       </main>
 
+      {/* Edit / Supersede Memory Modal */}
+      {memoryModal && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
+          <div
+            className="w-full max-w-lg rounded-xl border p-5 space-y-4"
+            style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">
+                {memoryModal.mode === 'supersede'
+                  ? 'Supersede memory (preserves old fact in history)'
+                  : 'Edit memory fact'}
+              </h3>
+              <button onClick={() => setMemoryModal(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <textarea
+                value={modalFactText}
+                onChange={(e) => setModalFactText(e.target.value)}
+                rows={4}
+                className="w-full px-3 py-2 rounded-lg border outline-none"
+                style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  value={modalTagsText}
+                  onChange={(e) => setModalTagsText(e.target.value)}
+                  placeholder="tags, comma-separated"
+                  className="px-3 py-2 rounded-lg border font-mono outline-none"
+                  style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                />
+                <label
+                  className="flex items-center gap-2 px-3 py-2 rounded-lg border"
+                  style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--muted)' }}
+                >
+                  <span>Importance</span>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1.0}
+                    step={0.1}
+                    value={modalImportance}
+                    onChange={(e) => setModalImportance(Number(e.target.value))}
+                    className="flex-1"
+                  />
+                  <span className="font-mono" style={{ color: 'var(--fg)' }}>
+                    {modalImportance.toFixed(1)}
+                  </span>
+                </label>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setMemoryModal(null)}
+                className="px-3 py-1.5 rounded-lg text-xs border"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSubmitMemoryModal}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium"
+                style={{ background: 'var(--primary)', color: 'var(--primary-fg)' }}
+              >
+                {memoryModal.mode === 'supersede' ? 'Supersede fact' : 'Save changes'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* New Space Modal */}
       {showNewSpace && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
@@ -1528,7 +2266,7 @@ export default function App() {
               <input
                 value={newSpaceName}
                 onChange={(e) => setNewSpaceName(e.target.value)}
-                placeholder="Space slug (e.g. client-alpha)"
+                placeholder="Space slug (e.g. memory or client-alpha)"
                 className="w-full px-3 py-2 rounded-lg border font-mono outline-none"
                 style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
               />
@@ -1574,22 +2312,29 @@ export default function App() {
               </button>
             </div>
             <div className="space-y-3 text-xs">
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <input
                   value={noteName}
                   onChange={(e) => setNoteName(e.target.value)}
                   placeholder="filename.md"
-                  className="col-span-2 px-3 py-2 rounded-lg border font-mono outline-none"
+                  className="px-3 py-2 rounded-lg border font-mono outline-none"
                   style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
                 />
                 <input
-                  value={noteTag}
-                  onChange={(e) => setNoteTag(e.target.value)}
-                  placeholder="tag"
+                  value={noteTagsInput}
+                  onChange={(e) => setNoteTagsInput(e.target.value)}
+                  placeholder="tags: arch, adr, powershell"
                   className="px-3 py-2 rounded-lg border font-mono outline-none"
                   style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
                 />
               </div>
+              <input
+                value={noteSourceLink}
+                onChange={(e) => setNoteSourceLink(e.target.value)}
+                placeholder="Optional provenance link (e.g. conversation://...)"
+                className="w-full px-3 py-2 rounded-lg border font-mono outline-none"
+                style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+              />
               <textarea
                 value={noteText}
                 onChange={(e) => setNoteText(e.target.value)}

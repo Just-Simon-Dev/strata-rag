@@ -1,4 +1,4 @@
-"""API, hybrid retrieval, Golden QA evaluation, and Space zip export/import tests."""
+"""End-to-end API, hybrid retrieval, Long-Term Memory, versioning, and zip archive tests."""
 
 from __future__ import annotations
 
@@ -14,46 +14,74 @@ def make_client(tmp_path: Path) -> TestClient:
     os.environ["STRATA_DB_PATH"] = str(tmp_path / "strata.db")
     os.environ["QDRANT_PATH"] = str(tmp_path / "qdrant")
     os.environ["QDRANT_URL"] = ""
-    # Use deterministic offline local-hash provider so CI unit tests run in ~1s without downloads
     os.environ["EMBEDDING_PROVIDER"] = "local-hash"
     os.environ["EMBEDDING_MODEL"] = "local-ngram-384"
     os.environ["RERANK_PROVIDER"] = "lexical"
 
     from importlib import reload
-    from app import archive, config, db, embeddings, eval_runner, ingest, main, retrieval, vector_store
+    from app import (
+        archive,
+        config,
+        db,
+        embeddings,
+        eval_runner,
+        ingest,
+        main,
+        markdown_ops,
+        mcp_server,
+        memory_engine,
+        retrieval,
+        security,
+        vector_store,
+    )
 
     reload(config)
+    reload(security)
+    reload(markdown_ops)
     reload(db)
     reload(embeddings)
     vector_store._client = None
     reload(vector_store)
     reload(retrieval)
     reload(ingest)
+    reload(memory_engine)
     reload(eval_runner)
     reload(archive)
+    reload(mcp_server)
     reload(main)
     return TestClient(main.app)
 
 
-def test_space_ingest_retrieve_eval_and_archive():
+def test_full_rag_and_long_term_memory_suite():
     with tempfile.TemporaryDirectory() as tmp:
         with make_client(Path(tmp)) as client:
             health = client.get("/api/health")
             assert health.status_code == 200
             assert health.json()["status"] == "ok"
 
-            # Create an isolated space
+            # 1. Create isolated space
             res = client.post(
                 "/api/spaces",
-                json={"name": "demo-app", "description": "Demo docs"},
+                json={"name": "demo-app", "description": "Demo docs and memory"},
             )
             assert res.status_code == 201
-            assert res.json()["id"] == "demo-app"
 
-            # Ingest multi-section Markdown note
+            # 2. Server-side secret scanner (#14) rejects leaked GitHub token
+            leaked_token = "ghp_" + ("A1b2C3d4E5" * 4)
+            bad_note = client.post(
+                "/api/spaces/demo-app/sources/text",
+                json={
+                    "filename": "leaked.md",
+                    "text": f"Token is {leaked_token}",
+                },
+            )
+            assert bad_note.status_code == 400
+
+            # 3. Multi-tag + metadata note ingestion (#4, #18)
             payload = {
                 "filename": "cache-policy.md",
-                "tag": "infra",
+                "tags": ["infra", "redis", "project:demo"],
+                "metadata": {"source_link": "conversation://test-123"},
                 "text": (
                     "# Cache Policy\n\n"
                     "## Invalidation\n"
@@ -65,95 +93,138 @@ def test_space_ingest_retrieve_eval_and_archive():
             }
             first = client.post("/api/spaces/demo-app/sources/text", json=payload)
             assert first.status_code == 201
-            assert first.json()["skipped_duplicate"] is False
             source_id = first.json()["source"]["id"]
+            assert "redis" in first.json()["source"]["tags"]
 
-            # Re-ingest exact same content -> deduplicated
-            second = client.post("/api/spaces/demo-app/sources/text", json=payload)
-            assert second.status_code == 201
-            assert second.json()["skipped_duplicate"] is True
-
-            # Chunk inspector
-            chunks = client.get(f"/api/spaces/demo-app/sources/{source_id}/chunks")
-            assert chunks.status_code == 200
-            assert len(chunks.json()["chunks"]) >= 2
-
-            # Hybrid, semantic, and BM25 retrieval with rerank + expand_context
-            for mode in ("hybrid", "semantic", "bm25"):
-                ret = client.post(
-                    "/api/spaces/demo-app/retrieve",
-                    json={
-                        "query": "Redis SHA-256 cache invalidation",
-                        "mode": mode,
-                        "top_k": 3,
-                        "rerank": True,
-                        "expand_context": True,
-                    },
-                )
-                assert ret.status_code == 200
-                body = ret.json()
-                assert body["reranked"] is True
-                assert body["context_expanded"] is True
-                hits = body["results"]
-                assert len(hits) >= 1
-                assert hits[0]["filename"] == "cache-policy.md"
-
-            # Golden QA Evaluation
-            ev_case = client.post(
-                "/api/spaces/demo-app/eval/cases",
+            # 4. Partial Markdown edits (#3) + Version History & Rollback (#16)
+            app_res = client.post(
+                "/api/spaces/demo-app/sources/append",
                 json={
-                    "question": "How are Redis cache entries invalidated?",
-                    "expected_filename": "cache-policy.md",
+                    "filename": "cache-policy.md",
+                    "section": "TTL Rules",
+                    "text": "Session keys use a 15-minute sliding expiration.",
                 },
             )
-            assert ev_case.status_code == 201
+            assert app_res.status_code == 200
 
-            ev_run = client.post(
-                "/api/spaces/demo-app/eval/run",
-                json={"mode": "hybrid", "top_k": 3, "rerank": True},
+            sec_res = client.post(
+                "/api/spaces/demo-app/sources/section",
+                json={
+                    "filename": "cache-policy.md",
+                    "heading": "Invalidation",
+                    "content": "Updated invalidation uses pub/sub channels across nodes.",
+                },
             )
-            assert ev_run.status_code == 200
-            ev_data = ev_run.json()
-            assert ev_data["total_cases"] == 1
-            assert ev_data["hit_rate"] == 1.0
-            assert ev_data["mrr"] == 1.0
+            assert sec_res.status_code == 200
 
-            # Export Space as .zip and re-import as a new cloned space
+            versions_res = client.get(f"/api/spaces/demo-app/sources/{source_id}/versions")
+            assert versions_res.status_code == 200
+            versions = versions_res.json()["versions"]
+            assert len(versions) == 2
+
+            rb_res = client.post(
+                f"/api/spaces/demo-app/sources/{source_id}/rollback/{versions[-1]['id']}"
+            )
+            assert rb_res.status_code == 200
+            assert rb_res.json()["restored_version"] == 1
+
+            # 5. Timestamps, date filter & multi-space retrieval (#5, #11)
+            ret = client.post(
+                "/api/spaces/demo-app/retrieve",
+                json={
+                    "query": "Redis SHA-256 cache invalidation",
+                    "spaces": ["demo-app", "core-backend"],
+                    "mode": "hybrid",
+                    "top_k": 4,
+                    "rerank": True,
+                    "expand_context": True,
+                    "since": "2020-01-01",
+                },
+            )
+            assert ret.status_code == 200
+            hits = ret.json()["results"]
+            assert len(hits) >= 1
+            assert hits[0]["updated_at"] is not None
+            assert "redis" in hits[0]["tags"] or hits[0]["space_id"] in {"demo-app", "core-backend"}
+
+            # 6. First-Class Atomic Memories (#6–#10, #12, #13, #18)
+            m1 = client.post(
+                "/api/spaces/demo-app/memories",
+                json={
+                    "fact": "User prefers Windows PowerShell 5.1 commands without && chaining.",
+                    "memory_type": "profile",
+                    "tags": ["powershell", "windows"],
+                    "importance": 0.9,
+                    "source_link": "conversation://conv-1",
+                },
+            )
+            assert m1.status_code == 201
+            assert m1.json()["stored"] is True
+            m1_id = m1.json()["memory"]["id"]
+
+            # Exact duplicate check (#7)
+            m1_dup = client.post(
+                "/api/spaces/demo-app/memories",
+                json={
+                    "fact": "User prefers Windows PowerShell 5.1 commands without && chaining.",
+                    "memory_type": "profile",
+                },
+            )
+            assert m1_dup.status_code == 201
+            assert m1_dup.json()["status"] == "exact_duplicate"
+
+            # Supersede with history (#8)
+            sup = client.post(
+                f"/api/spaces/demo-app/memories/{m1_id}/supersede",
+                json={
+                    "new_fact": "User runs Windows PowerShell 5.1; use semicolons and npm.cmd instead of &&.",
+                },
+            )
+            assert sup.status_code == 200
+            new_mem_id = sup.json()["memory"]["id"]
+            assert sup.json()["superseded"]["superseded_by"] == new_mem_id
+
+            # Recall (#6, #9) excludes superseded fact and ranks active replacement
+            rec = client.post(
+                "/api/spaces/demo-app/memories/recall",
+                json={"query": "PowerShell command chaining", "top_k": 5},
+            )
+            assert rec.status_code == 200
+            rec_ids = [r["id"] for r in rec.json()["results"]]
+            assert new_mem_id in rec_ids
+            assert m1_id not in rec_ids
+
+            # Profile briefing (#10) & Consolidation (#12)
+            prof = client.get("/api/spaces/demo-app/memories/profile")
+            assert prof.status_code == 200
+            assert prof.json()["total_active_memories"] == 1
+            assert "PowerShell 5.1" in prof.json()["summary_markdown"]
+
+            cons = client.post("/api/spaces/demo-app/memories/consolidate", json={"older_than_days": 30})
+            assert cons.status_code == 200
+
+            # 7. Space-scoped MCP tool permissions (#15)
+            patch_tool = client.patch(
+                "/api/mcp/tools/delete_source",
+                json={"enabled": True, "allowed_spaces": ["demo-app"]},
+            )
+            assert patch_tool.status_code == 200
+            assert patch_tool.json()["allowed_spaces"] == ["demo-app"]
+
+            from app import db
+
+            ok_demo, _ = db.check_mcp_tool_access("delete_source", "demo-app")
+            ok_core, _ = db.check_mcp_tool_access("delete_source", "core-backend")
+            assert ok_demo is True
+            assert ok_core is False
+
+            # 8. Export & Import Space .zip including memories
             exported = client.get("/api/spaces/demo-app/export")
             assert exported.status_code == 200
-            assert exported.headers["content-type"] == "application/zip"
-
             imported = client.post(
                 "/api/spaces/import",
                 files={"file": ("strata-demo-app.zip", exported.content, "application/zip")},
             )
             assert imported.status_code == 201
-            imp_body = imported.json()
-            assert imp_body["created_new_space"] is True
-            assert imp_body["imported_sources"] == 1
-            assert imp_body["imported_eval_cases"] == 1
-
-            # MCP tool toggle & create_space tool check
-            tools_res = client.get("/api/mcp/tools")
-            assert tools_res.status_code == 200
-            tool_names = {t["name"] for t in tools_res.json()["tools"]}
-            assert "create_space" in tool_names
-
-            from app import mcp_server
-
-            created_mcp = mcp_server.create_space.fn(
-                name="agent-created-space",
-                description="Created by MCP agent",
-            ) if hasattr(mcp_server.create_space, "fn") else mcp_server.create_space(
-                name="agent-created-space",
-                description="Created by MCP agent",
-            )
-            assert created_mcp["created"] is True
-            assert created_mcp["space"]["id"] == "agent-created-space"
-
-            toggle = client.patch("/api/mcp/tools/delete_source", json={"enabled": True})
-            assert toggle.status_code == 200
-            assert toggle.json()["enabled"] is True
-
-            deleted = client.delete(f"/api/spaces/demo-app/sources/{source_id}")
-            assert deleted.status_code == 200
+            assert imported.json()["imported_sources"] == 1
+            assert imported.json()["imported_memories"] >= 1

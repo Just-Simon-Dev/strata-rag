@@ -1,4 +1,4 @@
-"""Portable Space .zip Export and Import (on-demand user portability)."""
+"""Portable Space .zip Export and Import including documents, tags/metadata, memories, and Golden QA cases."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 from app import db, embeddings, ingest, vector_store
 
-ARCHIVE_FORMAT = "strata-space-v1"
+ARCHIVE_FORMAT = "strata-space-v2"
 MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB safety cap
 SLUG_CLEAN_RE = re.compile(r"[^a-z0-9-_]+")
 
@@ -22,13 +22,20 @@ def _safe_slug(raw: str) -> str:
 
 
 def export_space_zip(space_id: str) -> bytes:
-    """Package a space's metadata, raw documents, and Golden QA cases into a .zip."""
+    """Package a space's metadata, raw documents, atomic memories, and Golden QA cases into a .zip."""
     space = db.get_space(space_id)
     if not space:
         raise ValueError(f"Space '{space_id}' not found")
 
     sources = db.list_sources_with_text(space_id)
     eval_cases = db.list_eval_cases(space_id)
+    memories = db.list_memories(
+        space_id,
+        include_superseded=True,
+        include_archived=True,
+        include_expired=True,
+        limit=2000,
+    )
 
     manifest_sources: list[dict[str, Any]] = []
     buf = io.BytesIO()
@@ -48,6 +55,8 @@ def export_space_zip(space_id: str) -> bytes:
                     "filename": src["filename"],
                     "source_type": src["source_type"],
                     "tag": src["tag"],
+                    "tags": src["tags"],
+                    "metadata": src["metadata"],
                 }
             )
 
@@ -62,6 +71,7 @@ def export_space_zip(space_id: str) -> bytes:
                 "chunk_overlap": space["chunk_overlap"],
             },
             "sources": manifest_sources,
+            "memories": memories,
             "eval_cases": [
                 {
                     "question": c["question"],
@@ -92,7 +102,6 @@ def import_space_zip(zip_bytes: bytes, target_space_id: str | None = None) -> di
         if "manifest.json" in names:
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
 
-        # Resolve target space (create if needed)
         created_new = False
         if target_space_id:
             slug = _safe_slug(target_space_id)
@@ -137,16 +146,18 @@ def import_space_zip(zip_bytes: bytes, target_space_id: str | None = None) -> di
                 raw_text = zf.read(arc_path).decode("utf-8", errors="replace")
                 if not raw_text.strip():
                     continue
+                entry_tags = entry.get("tags") or ([entry["tag"]] if entry.get("tag") else ["imported"])
                 ingest.ingest_text(
                     space_id=slug,
                     filename=str(entry.get("filename") or PurePosixPath(arc_path).name),
                     text=raw_text,
-                    tag=str(entry.get("tag") or "imported"),
+                    tags=entry_tags,
+                    metadata=entry.get("metadata") or {},
                     source_type=entry.get("source_type"),
+                    secret_handling="off",
                 )
                 imported_sources += 1
         else:
-            # Generic .zip fallback: import any text/markdown/code/pdf files inside
             for info in zf.infolist():
                 if info.is_dir():
                     continue
@@ -158,6 +169,40 @@ def import_space_zip(zip_bytes: bytes, target_space_id: str | None = None) -> di
                     continue
                 ingest.ingest_file(space_id=slug, filename=p.name, data=data, tag="imported")
                 imported_sources += 1
+
+        imported_memories = 0
+        if manifest and isinstance(manifest.get("memories"), list):
+            existing_facts = {
+                " ".join(m["fact"].lower().split())
+                for m in db.list_memories(slug, include_superseded=True, include_archived=True, include_expired=True)
+            }
+            new_mems: list[dict[str, Any]] = []
+            for m in manifest["memories"]:
+                fact = str(m.get("fact", "")).strip()
+                if not fact or " ".join(fact.lower().split()) in existing_facts:
+                    continue
+                created_mem = db.create_memory_row(
+                    space_id=slug,
+                    fact=fact,
+                    memory_type=str(m.get("memory_type") or "semantic"),
+                    tags=m.get("tags") or ["imported"],
+                    importance=float(m.get("importance", 0.6)),
+                    source_link=m.get("source_link"),
+                    metadata=m.get("metadata") or {},
+                    expires_at=m.get("expires_at"),
+                )
+                if m.get("archived"):
+                    created_mem = db.update_memory_row(slug, created_mem["id"], archived=True) or created_mem
+                new_mems.append(created_mem)
+                existing_facts.add(" ".join(fact.lower().split()))
+                imported_memories += 1
+
+            if new_mems:
+                facts_list = [x["fact"] for x in new_mems]
+                dvecs = embeddings.embed_texts(facts_list)
+                svecs = embeddings.sparse_embed_texts(facts_list)
+                for mem_obj, dv, sv in zip(new_mems, dvecs, svecs):
+                    vector_store.upsert_memory_point(slug, mem_obj, dv, sv)
 
         imported_evals = 0
         if manifest and isinstance(manifest.get("eval_cases"), list):
@@ -177,5 +222,6 @@ def import_space_zip(zip_bytes: bytes, target_space_id: str | None = None) -> di
         "space": db.get_space(slug),
         "created_new_space": created_new,
         "imported_sources": imported_sources,
+        "imported_memories": imported_memories,
         "imported_eval_cases": imported_evals,
     }
