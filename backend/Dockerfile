@@ -11,10 +11,11 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY app ./app
 RUN uv sync --frozen --no-dev
 
-RUN mkdir -p /data
+RUN mkdir -p /data/fastembed
 
 ENV STRATA_DATA_DIR=/data \
     STRATA_DB_PATH=/data/strata.db \
+    FASTEMBED_CACHE_PATH=/data/fastembed \
     QDRANT_URL=http://qdrant:6333 \
     PYTHONUNBUFFERED=1
 

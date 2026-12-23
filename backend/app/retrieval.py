@@ -1,4 +1,4 @@
-"""Hybrid retrieval combining Qdrant dense vectors with BM25 via RRF."""
+"""Hybrid retrieval combining Qdrant dense + sparse BM25 RRF, reranking, and context expansion."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any, Literal
 from rank_bm25 import BM25Okapi
 
 from app import db, embeddings, vector_store
+from app.chunking import estimate_tokens
 
 RetrievalMode = Literal["hybrid", "semantic", "bm25"]
 TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
@@ -18,13 +19,14 @@ def _tokenize(text: str) -> list[str]:
     return [t.lower() for t in TOKEN_RE.findall(text)]
 
 
-def _bm25_search(
+def _legacy_bm25_search(
     space_id: str,
     query: str,
     limit: int,
     tag: str | None = None,
     source_type: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Fallback BM25 search over SQLite chunks for pre-hybrid legacy collections."""
     chunks = db.get_all_chunks_for_space(space_id)
     if tag:
         chunks = [c for c in chunks if c["metadata"].get("tag") == tag]
@@ -57,6 +59,7 @@ def _bm25_search(
                 "heading": ch.get("heading"),
                 "content": ch["content"],
                 "token_estimate": ch["token_estimate"],
+                "match_type": "bm25",
             }
         )
     return results
@@ -95,11 +98,38 @@ def _rrf_fuse(
     return fused
 
 
+def _expand_adjacent_chunks(space_id: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expand each hit with chunk_index - 1 and chunk_index + 1 from the same source."""
+    expanded: list[dict[str, Any]] = []
+    for hit in hits:
+        source_id = hit.get("source_id", "")
+        c_idx = int(hit.get("chunk_index", 0))
+        neighbors = db.get_neighbor_chunks(space_id, source_id, c_idx, radius=1)
+        if len(neighbors) <= 1:
+            expanded.append({**hit, "context_expanded": False})
+            continue
+
+        merged_text = "\n\n".join(n["content"].strip() for n in neighbors if n["content"].strip())
+        window = [neighbors[0]["chunk_index"], neighbors[-1]["chunk_index"]]
+        expanded.append(
+            {
+                **hit,
+                "content": merged_text,
+                "token_estimate": estimate_tokens(merged_text),
+                "context_expanded": True,
+                "context_window": window,
+            }
+        )
+    return expanded
+
+
 def retrieve(
     space_id: str,
     query: str,
     mode: RetrievalMode = "hybrid",
     top_k: int = 5,
+    rerank: bool = False,
+    expand_context: bool = False,
     tag: str | None = None,
     source_type: str | None = None,
     max_tokens: int | None = None,
@@ -109,30 +139,66 @@ def retrieve(
         raise ValueError(f"Space '{space_id}' not found")
 
     t0 = time.perf_counter()
-    fetch_k = max(top_k * 3, 15)
+    collection = space["collection_name"]
+    native_hybrid = vector_store.is_hybrid_collection(collection)
+    candidate_k = max(top_k * 4, 20) if rerank else top_k
+    prefetch_k = max(candidate_k * 2, 25)
 
     if mode == "bm25":
-        hits = _bm25_search(space_id, query, top_k, tag=tag, source_type=source_type)
+        if native_hybrid:
+            sp_q = embeddings.sparse_embed_query(query)
+            hits = vector_store.search_sparse(
+                collection, sp_q, limit=candidate_k, tag=tag, source_type=source_type
+            )
+            if not hits:
+                hits = _legacy_bm25_search(
+                    space_id, query, candidate_k, tag=tag, source_type=source_type
+                )
+        else:
+            hits = _legacy_bm25_search(
+                space_id, query, candidate_k, tag=tag, source_type=source_type
+            )
         for h in hits:
-            h["score"] = round(h["score"], 4)
-            h["match_type"] = "bm25"
+            h["score"] = round(max(0.0, float(h["score"])), 4)
     elif mode == "semantic":
         qvec = embeddings.embed_query(query)
         hits = vector_store.search_vectors(
-            space["collection_name"], qvec, limit=top_k, tag=tag, source_type=source_type
+            collection, qvec, limit=candidate_k, tag=tag, source_type=source_type
         )
         for h in hits:
-            h["score"] = round(max(0.0, h["score"]), 4)
-            h["match_type"] = "semantic"
+            h["score"] = round(max(0.0, float(h["score"])), 4)
     else:
         qvec = embeddings.embed_query(query)
-        dense_hits = vector_store.search_vectors(
-            space["collection_name"], qvec, limit=fetch_k, tag=tag, source_type=source_type
-        )
-        sparse_hits = _bm25_search(space_id, query, fetch_k, tag=tag, source_type=source_type)
-        hits = _rrf_fuse(dense_hits, sparse_hits, top_k=top_k)
+        if native_hybrid:
+            sp_q = embeddings.sparse_embed_query(query)
+            hits = vector_store.search_hybrid_native(
+                collection,
+                qvec,
+                sp_q,
+                limit=candidate_k,
+                prefetch_limit=prefetch_k,
+                tag=tag,
+                source_type=source_type,
+            )
+            for h in hits:
+                h["score"] = round(max(0.0, float(h["score"])), 4)
+        else:
+            dense_hits = vector_store.search_vectors(
+                collection, qvec, limit=prefetch_k, tag=tag, source_type=source_type
+            )
+            sparse_hits = _legacy_bm25_search(
+                space_id, query, prefetch_k, tag=tag, source_type=source_type
+            )
+            hits = _rrf_fuse(dense_hits, sparse_hits, top_k=candidate_k)
 
-    # Apply optional token budget for agent/MCP responses
+    if rerank and hits:
+        hits = embeddings.rerank_hits(query, hits, top_k=top_k)
+    else:
+        hits = hits[:top_k]
+
+    if expand_context and hits:
+        hits = _expand_adjacent_chunks(space_id, hits)
+
     if max_tokens is not None and max_tokens > 0:
         budgeted = []
         used = 0
@@ -149,6 +215,8 @@ def retrieve(
         "space_id": space_id,
         "query": query,
         "mode": mode,
+        "reranked": rerank,
+        "context_expanded": expand_context,
         "latency_ms": latency_ms,
         "results": hits,
     }

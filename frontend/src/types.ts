@@ -48,14 +48,57 @@ export interface RetrievalHit {
   content: string;
   token_estimate: number;
   match_type?: string;
+  reranked?: boolean;
+  context_expanded?: boolean;
+  context_window?: [number, number];
 }
 
 export interface RetrievalResponse {
   space_id: string;
   query: string;
   mode: 'hybrid' | 'semantic' | 'bm25';
+  reranked?: boolean;
+  context_expanded?: boolean;
   latency_ms: number;
   results: RetrievalHit[];
+}
+
+export interface EvalCase {
+  id: string;
+  space_id: string;
+  question: string;
+  expected_filename: string;
+  created_at: string;
+}
+
+export interface EvalCaseResult {
+  case_id: string;
+  question: string;
+  expected_filename: string;
+  hit: boolean;
+  matched_rank: number | null;
+  reciprocal_rank: number;
+  top_filenames: string[];
+  latency_ms: number;
+}
+
+export interface EvalRunResponse {
+  space_id: string;
+  mode: 'hybrid' | 'semantic' | 'bm25';
+  top_k: number;
+  rerank: boolean;
+  total_cases: number;
+  hit_rate: number;
+  mrr: number;
+  avg_latency_ms: number;
+  results: EvalCaseResult[];
+}
+
+export interface SpaceImportResponse {
+  space: Space;
+  created_new_space: boolean;
+  imported_sources: number;
+  imported_eval_cases: number;
 }
 
 export interface McpTool {
@@ -77,4 +120,5 @@ export interface HealthInfo {
   status: string;
   vector_db: string;
   embedding_model: string;
+  reranker_model?: string;
 }

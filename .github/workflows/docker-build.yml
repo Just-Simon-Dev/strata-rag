@@ -1,4 +1,4 @@
-name: Build & Push Docker Images
+name: Build, Push & Deploy Docker Images
 
 on:
   push:
@@ -13,7 +13,6 @@ env:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -46,6 +45,9 @@ jobs:
     name: Build ${{ matrix.service }}
     needs: test-backend
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -96,3 +98,48 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy-vm:
+    name: Deploy to VM
+    needs: build-images
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      VM_HOST: ${{ secrets.VM_HOST }}
+      VM_USER: ${{ secrets.VM_USER }}
+      VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+      VM_PORT: ${{ secrets.VM_PORT }}
+      VM_APP_DIR: ${{ secrets.VM_APP_DIR }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy updated GHCR images over SSH
+        run: |
+          if [ -z "$VM_HOST" ] || [ -z "$VM_USER" ] || [ -z "$VM_SSH_KEY" ]; then
+            echo "VM_HOST / VM_USER / VM_SSH_KEY secrets not configured yet — skipping automated VM deploy."
+            exit 0
+          fi
+
+          PORT="${VM_PORT:-22}"
+          APP_DIR="${VM_APP_DIR:-~/strata-rag}"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+
+          SSH_OPTS="-i ~/.ssh/id_deploy -p ${PORT} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+
+          ssh $SSH_OPTS "${VM_USER}@${VM_HOST}" "mkdir -p ${APP_DIR}"
+          scp -P "${PORT}" -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+            docker-compose.prod.yml "${VM_USER}@${VM_HOST}:${APP_DIR}/docker-compose.prod.yml"
+
+          ssh $SSH_OPTS "${VM_USER}@${VM_HOST}" "
+            set -e
+            cd ${APP_DIR}
+            echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+            docker compose -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans
+            docker image prune -f
+          "

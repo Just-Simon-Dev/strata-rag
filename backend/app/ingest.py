@@ -47,8 +47,15 @@ def ingest_text(
     )
 
     if not skipped and stored_chunks:
-        vectors = embeddings.embed_texts([c["content"] for c in stored_chunks])
-        vector_store.upsert_chunk_vectors(space["collection_name"], stored_chunks, vectors)
+        texts = [c["content"] for c in stored_chunks]
+        dense_vecs = embeddings.embed_texts(texts)
+        sparse_vecs = embeddings.sparse_embed_texts(texts)
+        vector_store.upsert_chunk_vectors(
+            space["collection_name"],
+            stored_chunks,
+            dense_vecs,
+            sparse_vectors=sparse_vecs,
+        )
 
     return {"source": source_meta, "skipped_duplicate": skipped}
 
@@ -78,6 +85,10 @@ def reindex_space(space_id: str) -> dict[str, Any]:
     if not space:
         raise ValueError(f"Space '{space_id}' not found")
 
+    # Sync active embedding model badge and rebuild collection with native hybrid dense + sparse
+    db.update_space(space_id, embedding_model=embeddings.active_model_label())
+    space = db.get_space(space_id) or space
+
     sources = db.list_sources(space_id)
     vector_store.delete_collection(space["collection_name"])
 
@@ -101,7 +112,6 @@ def reindex_space(space_id: str) -> dict[str, Any]:
             }
             for d in drafts
         ]
-        # Force rewrite by passing a sentinel mismatch or deleting first
         db.delete_source(space_id, full_src["id"])
         _, stored_chunks, _ = db.upsert_source_and_chunks(
             space_id=space_id,
@@ -113,16 +123,38 @@ def reindex_space(space_id: str) -> dict[str, Any]:
             chunks=chunk_dicts,
         )
         if stored_chunks:
-            vectors = embeddings.embed_texts([c["content"] for c in stored_chunks])
-            vector_store.upsert_chunk_vectors(space["collection_name"], stored_chunks, vectors)
+            texts = [c["content"] for c in stored_chunks]
+            dense_vecs = embeddings.embed_texts(texts)
+            sparse_vecs = embeddings.sparse_embed_texts(texts)
+            vector_store.upsert_chunk_vectors(
+                space["collection_name"],
+                stored_chunks,
+                dense_vecs,
+                sparse_vectors=sparse_vecs,
+            )
             total_chunks += len(stored_chunks)
 
     return {"space_id": space_id, "sources": len(sources), "chunks": total_chunks}
 
 
 def seed_default_data() -> None:
-    """Create initial example spaces when running on a brand-new database."""
+    """Create initial example spaces and Golden QA eval cases on a fresh database."""
     if db.list_spaces():
+        # Backfill starter Golden QA cases on core-backend if none exist yet
+        if db.get_space("core-backend") and not db.list_eval_cases("core-backend"):
+            existing_files = {s["filename"] for s in db.list_sources("core-backend")}
+            if "auth-middleware.md" in existing_files:
+                db.create_eval_case(
+                    "core-backend",
+                    "How are refresh tokens rotated and revoked on reuse?",
+                    "auth-middleware.md",
+                )
+            if "retrieval-api.md" in existing_files:
+                db.create_eval_case(
+                    "core-backend",
+                    "How does SHA-256 deduplication prevent re-embedding unchanged files?",
+                    "retrieval-api.md",
+                )
         return
 
     model_label = embeddings.active_model_label()
@@ -159,6 +191,16 @@ def seed_default_data() -> None:
             "Every uploaded document is SHA-256 hashed. Re-uploading unchanged content is "
             "skipped automatically without regenerating embeddings."
         ),
+    )
+    db.create_eval_case(
+        "core-backend",
+        "How are refresh tokens rotated and revoked on reuse?",
+        "auth-middleware.md",
+    )
+    db.create_eval_case(
+        "core-backend",
+        "How does SHA-256 deduplication prevent re-embedding unchanged files?",
+        "retrieval-api.md",
     )
 
     db.create_space(

@@ -1,6 +1,6 @@
 # Strata
 
-**Project-scoped RAG workspace** with hybrid text + vector retrieval (**Qdrant + BM25 + RRF**), chunk inspection, a minimalistic React UI, and a scoped **FastMCP** server — all running via **Docker Compose**.
+**Project-scoped RAG workspace** with ONNX neural + sparse hybrid retrieval (**Qdrant + FastEmbed + Cross-Encoder Reranker**), Golden QA evaluation, portable `.zip` space export/import, a minimalistic React UI, and a scoped **FastMCP** server — all running via **Docker Compose**.
 
 ## Quickstart (Docker Compose)
 
@@ -10,7 +10,7 @@ docker compose up --build -d
 
 Services started:
 - **UI**: `http://localhost:3000` (Nginx serving React build + proxying `/api/*`)
-- **Backend API**: `http://localhost:8000` (FastAPI + SQLite + hybrid retrieval)
+- **Backend API**: `http://localhost:8000` (FastAPI + SQLite + hybrid ONNX retrieval)
 - **Qdrant Vector DB**: `http://localhost:6333` (persistent volume `qdrant_data`)
 
 ### Connect an MCP Client (Antigravity / Cursor / Claude)
@@ -84,55 +84,51 @@ To verify in Antigravity, open **Additional Options (`...`) → MCP Servers** an
 
 ### Environment Overrides (Optional)
 
-Pass via `.env` or shell before `docker compose up`:
+By default, Strata runs ONNX models locally inside the backend container (`BAAI/bge-small-en-v1.5` + `Qdrant/bm25` + `Xenova/ms-marco-MiniLM-L-6-v2`, cached in `/data/fastembed`). Override via `.env` if desired:
 
 ```bash
-EMBEDDING_PROVIDER=ollama        # local-hash | ollama | openai
-EMBEDDING_MODEL=bge-m3
-EMBEDDING_DIM=1024
+EMBEDDING_PROVIDER=fastembed     # fastembed | local-hash | ollama | openai
+EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
+EMBEDDING_DIM=384
+RERANK_PROVIDER=fastembed        # fastembed | lexical
+RERANK_MODEL=Xenova/ms-marco-MiniLM-L-6-v2
 OLLAMA_URL=http://host.docker.internal:11434
 ```
 
-### Common Commands
-
-```bash
-# View logs
-docker compose logs -f
-
-# Stop services (keeps data volumes)
-docker compose down
-
-# Stop and wipe all data
-docker compose down -v
-```
+> **Upgrading existing spaces**: Click **Save & re-index** in **Space Settings** to upgrade pre-existing single-vector collections to native Qdrant dense + sparse BM25 collections with `BAAI/bge-small-en-v1.5`.
 
 ## Features
 
-- **Isolated Project Spaces**: Every space gets its own Qdrant collection (`space_<slug>`), chunking settings, and scoped MCP endpoint.
-- **Hybrid Retrieval (RRF)**: Combines dense cosine similarity from Qdrant with sparse BM25 lexical matching using Reciprocal Rank Fusion (`k=60`). Supports `hybrid`, `semantic`, and `bm25` modes plus `max_tokens` budgeting.
-- **Structure-Aware Chunking & Deduplication**: Markdown heading-aware splitting, PDF page extraction, code-friendly chunking, and SHA-256 deduplication.
-- **Minimalistic Web UI**: **Documents + Chunk Inspector**, **Retrieve Playground**, **MCP Tools + Live Logs**, and **Space Settings** with light/dark mode.
-- **Scoped MCP Server (`strata-mcp`)**: Exposes `list_spaces`, `search_space`, `get_document`, `ingest_note`, and `delete_source` with live enable/disable gating from the UI.
+- **Native Hybrid Retrieval + Cross-Encoder Reranking**: Combines dense ONNX embeddings (`BAAI/bge-small-en-v1.5`) and Qdrant native sparse BM25 vectors (`Qdrant/bm25`) via Reciprocal Rank Fusion, with optional ONNX Cross-Encoder reranking (`Xenova/ms-marco-MiniLM-L-6-v2`) and adjacent-chunk context expansion (`±1` chunk).
+- **Golden QA Evaluation Tab**: Benchmark each space with `(question → expected source)` pairs and score **Hit@K**, **MRR**, and latency across `hybrid`, `semantic`, and `bm25` modes.
+- **Portable Space Export / Import (`.zip`)**: One-click export of a space's raw documents, tags, chunk settings, and Golden QA cases into a `.zip` archive, and import into an existing or brand-new space.
+- **Isolated Project Spaces & Deduplication**: Per-space Qdrant collections (`space_<slug>`), Markdown heading-aware splitting, PDF page extraction, and SHA-256 deduplication.
+- **Scoped MCP Server (`strata-mcp`)**: Exposes `list_spaces`, `search_space` (with `rerank` & `expand_context`), `get_document`, `ingest_note`, and `delete_source` with live enable/disable gating from the UI.
 
-## VM Production Deployment
+## VM Production Deployment & Automated CD
 
-Pull prebuilt GHCR images instead of building on the VM (keeps Qdrant and the backend internal, exposes only `127.0.0.1:3000`):
+Pull prebuilt GHCR images on your VM (keeps Qdrant and backend internal, exposes `127.0.0.1:3000`):
 
 ```bash
 docker compose -f docker-compose.prod.yml pull
 docker compose -f docker-compose.prod.yml up -d
 ```
 
-See [`Caddyfile.example`](Caddyfile.example) for automatic HTTPS + Basic Auth via Caddy, or protect access using Tailscale / Cloudflare Tunnel.
+See [`Caddyfile.example`](Caddyfile.example) for automatic HTTPS + Basic Auth via Caddy.
 
-## CI/CD (GitHub Actions)
+### Automated VM Deploy (GitHub Actions)
 
-The workflow in [`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml) automatically:
-- Runs backend `pytest` on every push and pull request
-- Rebuilds both `backend` and `frontend` Docker images with Buildx + GHA layer caching
-- Pushes images to **GitHub Container Registry (GHCR)** on pushes to `main` and `v*.*.*` tags using the built-in `GITHUB_TOKEN`:
-  - `ghcr.io/just-simon-dev/strata-rag-backend:latest`
-  - `ghcr.io/just-simon-dev/strata-rag-frontend:latest`
+[`.github/workflows/docker-build.yml`](.github/workflows/docker-build.yml) runs backend tests, builds & pushes `backend` and `frontend` images to GHCR, and automatically deploys to your VM over SSH on every push to `main` once you add these **Repository Secrets** (`Settings → Secrets and variables → Actions`):
+
+| Secret | Required | Example |
+| --- | --- | --- |
+| `VM_HOST` | Yes | `45.76.123.45` |
+| `VM_USER` | Yes | `root` |
+| `VM_SSH_KEY` | Yes | Private SSH key (`id_ed25519`) authorized on the VM |
+| `VM_PORT` | Optional | `22` (default) |
+| `VM_APP_DIR` | Optional | `~/strata-rag` (default) |
+
+If those secrets are not set yet, the `deploy-vm` job skips cleanly without failing CI.
 
 ## Local Development (Optional)
 
@@ -142,26 +138,4 @@ cd backend && uv sync --extra dev && uv run pytest -v
 
 # Frontend dev server
 cd frontend && npm install && npm run dev
-```
-
-## Architecture
-
-```
-strata-rag/
-├── docker-compose.yml       # Full stack: qdrant + backend + frontend
-├── backend/
-│   ├── Dockerfile
-│   ├── app/
-│   │   ├── main.py          # FastAPI REST API + Docker MCP config snippet
-│   │   ├── mcp_server.py    # FastMCP server with --space scoping & logging
-│   │   ├── retrieval.py     # Hybrid Qdrant + BM25 + RRF engine
-│   │   ├── vector_store.py  # Qdrant wrapper (server or embedded local)
-│   │   ├── embeddings.py    # Pluggable embeddings (local-hash / ollama / openai)
-│   │   ├── chunking.py      # Structure-aware chunker & PDF/text extraction
-│   │   ├── ingest.py        # Deduped ingestion, re-indexing, default seed
-│   │   └── db.py            # SQLite metadata, MCP toggles & call logs
-│   └── tests/test_api.py    # End-to-end API & retrieval tests
-└── frontend/
-    ├── Dockerfile           # Multi-stage Node 22 build -> Nginx Alpine
-    └── nginx.conf           # Serves SPA and proxies /api/* -> backend:8000
 ```

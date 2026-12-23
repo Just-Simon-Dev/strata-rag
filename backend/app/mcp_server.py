@@ -63,10 +63,12 @@ def search_space(
     space: str | None = None,
     mode: Literal["hybrid", "semantic", "bm25"] = "hybrid",
     top_k: int = 5,
+    rerank: bool = False,
+    expand_context: bool = False,
     tag: str | None = None,
     max_tokens: int | None = 1800,
 ) -> dict[str, Any]:
-    """Retrieve ranked chunks from a project space using hybrid (Qdrant + BM25) search."""
+    """Retrieve ranked chunks from a project space using hybrid search, optional cross-encoder reranking, and adjacent-chunk context expansion."""
     _ensure_enabled("search_space")
     target = _resolve_space(space)
     result = retrieval.retrieve(
@@ -74,13 +76,21 @@ def search_space(
         query=query,
         mode=mode,
         top_k=top_k,
+        rerank=rerank,
+        expand_context=expand_context,
         tag=tag,
         max_tokens=max_tokens,
     )
+    flags = []
+    if rerank:
+        flags.append("rerank")
+    if expand_context:
+        flags.append("+ctx")
+    flag_str = f" [{' '.join(flags)}]" if flags else ""
     db.log_mcp_call(
         "search_space",
         target,
-        f'mode={mode} top_k={top_k} → {len(result["results"])} hit(s)',
+        f'mode={mode} top_k={top_k}{flag_str} → {len(result["results"])} hit(s)',
         result["latency_ms"],
     )
     return result

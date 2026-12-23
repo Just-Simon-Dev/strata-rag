@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CheckCircle2,
   Copy,
   Database,
+  Download,
   FileText,
+  FlaskConical,
   Layers,
   Moon,
   Plus,
@@ -14,10 +17,14 @@ import {
   Trash2,
   Upload,
   X,
+  XCircle,
 } from 'lucide-react';
 import { api } from './api';
 import type {
   Chunk,
+  EvalCase,
+  EvalCaseResult,
+  EvalRunResponse,
   HealthInfo,
   McpLog,
   McpTool,
@@ -26,7 +33,7 @@ import type {
   Space,
 } from './types';
 
-type Tab = 'documents' | 'retrieve' | 'mcp' | 'settings';
+type Tab = 'documents' | 'retrieve' | 'eval' | 'mcp' | 'settings';
 
 export default function App() {
   const [dark, setDark] = useState(false);
@@ -44,8 +51,19 @@ export default function App() {
   const [query, setQuery] = useState('How does token refresh and rate limiting work?');
   const [mode, setMode] = useState<'hybrid' | 'semantic' | 'bm25'>('hybrid');
   const [topK, setTopK] = useState(5);
+  const [rerank, setRerank] = useState(true);
+  const [expandContext, setExpandContext] = useState(false);
   const [retrievalRes, setRetrievalRes] = useState<RetrievalResponse | null>(null);
   const [searching, setSearching] = useState(false);
+
+  const [evalCases, setEvalCases] = useState<EvalCase[]>([]);
+  const [evalQuestion, setEvalQuestion] = useState('');
+  const [evalExpectedFile, setEvalExpectedFile] = useState('');
+  const [evalMode, setEvalMode] = useState<'hybrid' | 'semantic' | 'bm25'>('hybrid');
+  const [evalTopK, setEvalTopK] = useState(3);
+  const [evalRerank, setEvalRerank] = useState(true);
+  const [evalRun, setEvalRun] = useState<EvalRunResponse | null>(null);
+  const [runningEval, setRunningEval] = useState(false);
 
   const [mcpTools, setMcpTools] = useState<McpTool[]>([]);
   const [mcpLogs, setMcpLogs] = useState<McpLog[]>([]);
@@ -65,10 +83,12 @@ export default function App() {
 
   const [toast, setToast] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const importNewZipRef = useRef<HTMLInputElement>(null);
+  const importMergeZipRef = useRef<HTMLInputElement>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(null), 2600);
+    window.setTimeout(() => setToast(null), 2800);
   }, []);
 
   useEffect(() => {
@@ -100,14 +120,22 @@ export default function App() {
     if (!spaceId) {
       setSources([]);
       setChunks([]);
+      setEvalCases([]);
       setMcpConfigJson('');
       return;
     }
-    const [{ sources: srcList }, cfg] = await Promise.all([
+    const [{ sources: srcList }, { cases: evList }, cfg] = await Promise.all([
       api.listSources(spaceId),
+      api.listEvalCases(spaceId),
       api.mcpConfig(spaceId),
     ]);
     setSources(srcList);
+    setEvalCases(evList);
+    setEvalExpectedFile((prev) =>
+      prev && srcList.some((s) => s.filename === prev)
+        ? prev
+        : srcList[0]?.filename ?? '',
+    );
     setMcpConfigJson(JSON.stringify(cfg, null, 2));
     setSelectedSourceId((prev) =>
       prev && srcList.some((s) => s.id === prev) ? prev : srcList[0]?.id ?? null,
@@ -129,6 +157,7 @@ export default function App() {
     if (!activeSpaceId) return;
     loadSpaceDetails(activeSpaceId).catch((e) => notify(e.message));
     setRetrievalRes(null);
+    setEvalRun(null);
   }, [activeSpaceId, loadSpaceDetails, notify]);
 
   useEffect(() => {
@@ -162,6 +191,16 @@ export default function App() {
     () => sources.reduce((acc, s) => acc + s.chunk_count, 0),
     [sources],
   );
+
+  const evalResultMap = useMemo(() => {
+    const map = new Map<string, EvalCaseResult>();
+    if (evalRun) {
+      for (const r of evalRun.results) {
+        map.set(r.case_id, r);
+      }
+    }
+    return map;
+  }, [evalRun]);
 
   async function handleCreateSpace() {
     if (!newSpaceName.trim()) return;
@@ -248,13 +287,89 @@ export default function App() {
     if (!activeSpaceId || !query.trim()) return;
     setSearching(true);
     try {
-      const res = await api.retrieve(activeSpaceId, { query, mode, top_k: topK });
+      const res = await api.retrieve(activeSpaceId, {
+        query,
+        mode,
+        top_k: topK,
+        rerank,
+        expand_context: expandContext,
+      });
       setRetrievalRes(res);
     } catch (e) {
       notify((e as Error).message);
     } finally {
       setSearching(false);
     }
+  }
+
+  async function handleAddEvalCase() {
+    if (!activeSpaceId || !evalQuestion.trim() || !evalExpectedFile.trim()) return;
+    try {
+      await api.createEvalCase(activeSpaceId, {
+        question: evalQuestion.trim(),
+        expected_filename: evalExpectedFile.trim(),
+      });
+      setEvalQuestion('');
+      await loadSpaceDetails(activeSpaceId);
+      notify('Added Golden QA case');
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
+  async function handleDeleteEvalCase(caseId: string) {
+    if (!activeSpaceId) return;
+    try {
+      await api.deleteEvalCase(activeSpaceId, caseId);
+      await loadSpaceDetails(activeSpaceId);
+      setEvalRun(null);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+
+  async function handleRunEval() {
+    if (!activeSpaceId) return;
+    setRunningEval(true);
+    try {
+      const res = await api.runEval(activeSpaceId, {
+        mode: evalMode,
+        top_k: evalTopK,
+        rerank: evalRerank,
+      });
+      setEvalRun(res);
+      notify(
+        `Hit@${evalTopK}: ${Math.round(res.hit_rate * 100)}% · MRR: ${res.mrr.toFixed(2)}`,
+      );
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      setRunningEval(false);
+    }
+  }
+
+  async function handleImportZip(fileList: FileList | null, targetSpace?: string) {
+    if (!fileList || !fileList.length) return;
+    const file = fileList[0];
+    try {
+      const res = await api.importSpaceZip(file, targetSpace);
+      await loadSpaces(res.space.id);
+      await loadSpaceDetails(res.space.id);
+      notify(
+        `Imported ${res.imported_sources} source(s) & ${res.imported_eval_cases} eval case(s) into "${res.space.name}"`,
+      );
+    } catch (e) {
+      notify((e as Error).message);
+    } finally {
+      if (importNewZipRef.current) importNewZipRef.current.value = '';
+      if (importMergeZipRef.current) importMergeZipRef.current.value = '';
+    }
+  }
+
+  function handleExportZip() {
+    if (!activeSpace) return;
+    window.location.href = api.exportSpaceUrl(activeSpace.id);
+    notify(`Downloading strata-${activeSpace.id}.zip`);
   }
 
   async function handleToggleTool(tool: McpTool) {
@@ -289,6 +404,22 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen w-full" style={{ background: 'var(--bg)', color: 'var(--fg)' }}>
+      {/* Hidden input for sidebar space .zip import */}
+      <input
+        ref={importNewZipRef}
+        type="file"
+        accept=".zip"
+        className="hidden"
+        onChange={(e) => handleImportZip(e.target.files)}
+      />
+      <input
+        ref={importMergeZipRef}
+        type="file"
+        accept=".zip"
+        className="hidden"
+        onChange={(e) => handleImportZip(e.target.files, activeSpace?.id)}
+      />
+
       {/* Sidebar */}
       <aside
         className="w-60 shrink-0 flex flex-col border-r"
@@ -325,13 +456,23 @@ export default function App() {
             >
               Spaces
             </span>
-            <button
-              onClick={() => setShowNewSpace(true)}
-              className="text-xs px-1.5 py-0.5 rounded hover:opacity-80 transition flex items-center gap-0.5"
-              style={{ color: 'var(--muted)' }}
-            >
-              <Plus className="w-3 h-3" /> New
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => importNewZipRef.current?.click()}
+                className="text-xs px-1.5 py-0.5 rounded hover:opacity-80 transition"
+                style={{ color: 'var(--muted)' }}
+                title="Import space from .zip"
+              >
+                Import
+              </button>
+              <button
+                onClick={() => setShowNewSpace(true)}
+                className="text-xs px-1.5 py-0.5 rounded hover:opacity-80 transition flex items-center gap-0.5"
+                style={{ color: 'var(--muted)' }}
+              >
+                <Plus className="w-3 h-3" /> New
+              </button>
+            </div>
           </div>
 
           <nav className="space-y-1">
@@ -369,6 +510,13 @@ export default function App() {
                 style={{ color: 'var(--muted)' }}
               >
                 <Search className="w-3.5 h-3.5" /> Test Retrieval
+              </button>
+              <button
+                onClick={() => setActiveTab('eval')}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md transition"
+                style={{ color: 'var(--muted)' }}
+              >
+                <FlaskConical className="w-3.5 h-3.5" /> Golden QA Eval
               </button>
               <button
                 onClick={() => {
@@ -443,6 +591,15 @@ export default function App() {
 
             <div className="flex items-center gap-2 shrink-0">
               <button
+                onClick={handleExportZip}
+                disabled={!activeSpace}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 hover:opacity-80 transition disabled:opacity-40"
+                style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+                title="Download space as portable .zip"
+              >
+                <Download className="w-3.5 h-3.5" /> Export
+              </button>
+              <button
                 onClick={copyMcpConfig}
                 className="px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 hover:opacity-80 transition"
                 style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
@@ -461,16 +618,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-6 mt-5 -mb-px text-xs font-medium">
-            {(['documents', 'retrieve', 'mcp', 'settings'] as Tab[]).map((tab) => {
+            {(['documents', 'retrieve', 'eval', 'mcp', 'settings'] as Tab[]).map((tab) => {
               const active = activeTab === tab;
               const label =
                 tab === 'documents'
                   ? `Documents (${sources.length})`
                   : tab === 'retrieve'
                     ? 'Retrieve'
-                    : tab === 'mcp'
-                      ? 'MCP Tools'
-                      : 'Space Settings';
+                    : tab === 'eval'
+                      ? `Evaluation (${evalCases.length})`
+                      : tab === 'mcp'
+                        ? 'MCP Tools'
+                        : 'Space Settings';
               return (
                 <button
                   key={tab}
@@ -499,7 +658,7 @@ export default function App() {
                 {[
                   ['Sources', sources.length],
                   ['Chunks', totalChunks],
-                  ['Retrieval', 'Hybrid + RRF'],
+                  ['Reranker', health?.reranker_model?.split('/').pop() ?? 'Cross-Encoder'],
                   ['Collection', activeSpace?.collection_name ?? '—'],
                 ].map(([label, value]) => (
                   <div
@@ -756,7 +915,23 @@ export default function App() {
                       ))}
                     </div>
                   </div>
-                  <div className="flex items-center gap-4" style={{ color: 'var(--muted)' }}>
+                  <div className="flex flex-wrap items-center gap-4" style={{ color: 'var(--muted)' }}>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={rerank}
+                        onChange={(e) => setRerank(e.target.checked)}
+                      />
+                      <span>Rerank</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={expandContext}
+                        onChange={(e) => setExpandContext(e.target.checked)}
+                      />
+                      <span>Context ±1</span>
+                    </label>
                     <label className="flex items-center gap-1.5">
                       Top-K
                       <select
@@ -796,7 +971,7 @@ export default function App() {
                     style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
                   >
                     <div className="flex items-center justify-between gap-3 text-xs">
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
                         <span className="font-mono" style={{ color: 'var(--muted)' }}>
                           #{i + 1}
                         </span>
@@ -811,6 +986,30 @@ export default function App() {
                         >
                           {hit.match_type ?? hit.source_type}
                         </span>
+                        {hit.reranked && (
+                          <span
+                            className="px-1.5 py-0.5 rounded border font-mono"
+                            style={{
+                              background: 'var(--bg)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--accent)',
+                            }}
+                          >
+                            reranked
+                          </span>
+                        )}
+                        {hit.context_expanded && hit.context_window && (
+                          <span
+                            className="px-1.5 py-0.5 rounded border font-mono"
+                            style={{
+                              background: 'var(--bg)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--muted)',
+                            }}
+                          >
+                            chunks #{hit.context_window[0] + 1}–#{hit.context_window[1] + 1}
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
                         <div
@@ -836,6 +1035,239 @@ export default function App() {
                     </p>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {/* GOLDEN QA EVALUATION TAB */}
+          {activeTab === 'eval' && (
+            <div className="space-y-5">
+              {/* Metrics Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {[
+                  [
+                    `Hit@${evalRun?.top_k ?? evalTopK}`,
+                    evalRun ? `${Math.round(evalRun.hit_rate * 100)}%` : '—',
+                  ],
+                  ['MRR', evalRun ? evalRun.mrr.toFixed(3) : '—'],
+                  ['Avg Latency', evalRun ? `${evalRun.avg_latency_ms} ms` : '—'],
+                  ['Golden Cases', evalCases.length],
+                ].map(([label, value]) => (
+                  <div
+                    key={String(label)}
+                    className="p-3.5 rounded-xl border"
+                    style={{ background: 'var(--card)', borderColor: 'var(--card-border)' }}
+                  >
+                    <div className="text-xs" style={{ color: 'var(--muted)' }}>
+                      {label}
+                    </div>
+                    <div className="text-base font-semibold mt-0.5 font-mono tabular-nums">
+                      {value}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Run Controls + Add Case */}
+              <div
+                className="rounded-xl border p-4 space-y-4"
+                style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div
+                      className="inline-flex rounded-lg border p-0.5"
+                      style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                    >
+                      {(['hybrid', 'semantic', 'bm25'] as const).map((m) => (
+                        <button
+                          key={m}
+                          onClick={() => setEvalMode(m)}
+                          className="px-2.5 py-1 rounded-md capitalize transition font-medium"
+                          style={{
+                            background: evalMode === m ? 'var(--card)' : 'transparent',
+                            color: evalMode === m ? 'var(--fg)' : 'var(--muted)',
+                          }}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                    <label className="flex items-center gap-1.5" style={{ color: 'var(--muted)' }}>
+                      Top-K
+                      <select
+                        value={evalTopK}
+                        onChange={(e) => setEvalTopK(Number(e.target.value))}
+                        className="px-1.5 py-0.5 rounded border font-mono"
+                        style={{
+                          background: 'var(--bg)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--fg)',
+                        }}
+                      >
+                        <option value={1}>1</option>
+                        <option value={3}>3</option>
+                        <option value={5}>5</option>
+                        <option value={10}>10</option>
+                      </select>
+                    </label>
+                    <label
+                      className="flex items-center gap-1.5 cursor-pointer"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={evalRerank}
+                        onChange={(e) => setEvalRerank(e.target.checked)}
+                      />
+                      <span>Cross-Encoder Rerank</span>
+                    </label>
+                  </div>
+
+                  <button
+                    onClick={handleRunEval}
+                    disabled={runningEval || evalCases.length === 0}
+                    className="px-4 py-1.5 rounded-lg text-xs font-medium disabled:opacity-40"
+                    style={{ background: 'var(--primary)', color: 'var(--primary-fg)' }}
+                  >
+                    {runningEval ? 'Running…' : 'Run evaluation'}
+                  </button>
+                </div>
+
+                {/* Add Golden QA Pair */}
+                <div
+                  className="pt-3 border-t flex flex-col sm:flex-row gap-2 text-xs"
+                  style={{ borderColor: 'var(--card-border)' }}
+                >
+                  <input
+                    value={evalQuestion}
+                    onChange={(e) => setEvalQuestion(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleAddEvalCase()}
+                    placeholder="New benchmark question (e.g. How are refresh tokens rotated?)"
+                    className="flex-1 px-3 py-2 rounded-lg border outline-none"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  />
+                  {sources.length > 0 ? (
+                    <select
+                      value={evalExpectedFile}
+                      onChange={(e) => setEvalExpectedFile(e.target.value)}
+                      className="sm:w-56 px-2.5 py-2 rounded-lg border font-mono outline-none"
+                      style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                    >
+                      {sources.map((s) => (
+                        <option key={s.id} value={s.filename}>
+                          {s.filename}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      value={evalExpectedFile}
+                      onChange={(e) => setEvalExpectedFile(e.target.value)}
+                      placeholder="expected-source.md"
+                      className="sm:w-52 px-3 py-2 rounded-lg border font-mono outline-none"
+                      style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                    />
+                  )}
+                  <button
+                    onClick={handleAddEvalCase}
+                    disabled={!evalQuestion.trim() || !evalExpectedFile.trim()}
+                    className="px-3 py-2 rounded-lg border font-medium shrink-0 disabled:opacity-40"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  >
+                    + Add case
+                  </button>
+                </div>
+              </div>
+
+              {/* Golden QA Table */}
+              <div
+                className="rounded-xl border overflow-hidden"
+                style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+              >
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr
+                      className="border-b"
+                      style={{ borderColor: 'var(--card-border)', color: 'var(--muted)' }}
+                    >
+                      <th className="py-2.5 px-4 font-medium">Question</th>
+                      <th className="py-2.5 px-3 font-medium">Expected Source</th>
+                      <th className="py-2.5 px-3 font-medium text-center">Rank</th>
+                      <th className="py-2.5 px-3 font-medium text-right">RR</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {evalCases.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={5}
+                          className="py-8 text-center"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          Add a few (question → expected source) pairs above to benchmark retrieval quality.
+                        </td>
+                      </tr>
+                    ) : (
+                      evalCases.map((c) => {
+                        const r = evalResultMap.get(c.id);
+                        return (
+                          <tr
+                            key={c.id}
+                            className="border-t"
+                            style={{ borderColor: 'var(--card-border)' }}
+                          >
+                            <td className="py-3 px-4">
+                              <div className="font-medium">{c.question}</div>
+                              {r && r.top_filenames.length > 0 && (
+                                <div
+                                  className="font-mono mt-0.5 truncate max-w-md"
+                                  style={{ color: 'var(--muted)' }}
+                                >
+                                  top: {r.top_filenames.join(', ')} ({r.latency_ms}ms)
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 font-mono">{c.expected_filename}</td>
+                            <td className="py-3 px-3 text-center font-mono">
+                              {!r ? (
+                                <span style={{ color: 'var(--muted)' }}>—</span>
+                              ) : r.hit ? (
+                                <span
+                                  className="inline-flex items-center gap-1 font-semibold"
+                                  style={{ color: 'var(--success)' }}
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" /> #{r.matched_rank}
+                                </span>
+                              ) : (
+                                <span
+                                  className="inline-flex items-center gap-1"
+                                  style={{ color: 'var(--danger)' }}
+                                >
+                                  <XCircle className="w-3.5 h-3.5" /> Miss
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono tabular-nums">
+                              {r ? r.reciprocal_rank.toFixed(2) : '—'}
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              <button
+                                onClick={() => handleDeleteEvalCase(c.id)}
+                                className="p-1 rounded hover:opacity-70"
+                                style={{ color: 'var(--muted)' }}
+                                title="Delete case"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
@@ -973,9 +1405,9 @@ export default function App() {
                     />
                   </label>
                   <label className="space-y-1.5">
-                    <span style={{ color: 'var(--muted)' }}>Embedding Model</span>
+                    <span style={{ color: 'var(--muted)' }}>Active Embedding Model</span>
                     <input
-                      value={activeSpace.embedding_model}
+                      value={health?.embedding_model ?? activeSpace.embedding_model}
                       readOnly
                       className="w-full px-3 py-2 rounded-lg border font-mono"
                       style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
@@ -1030,6 +1462,47 @@ export default function App() {
                     style={{ background: 'var(--primary)', color: 'var(--primary-fg)' }}
                   >
                     Save & re-index
+                  </button>
+                </div>
+              </div>
+
+              {/* Space Export / Import Card */}
+              <div
+                className="rounded-xl border p-5 space-y-3"
+                style={{ background: 'var(--card)', borderColor: 'var(--border)' }}
+              >
+                <h2
+                  className="text-sm font-semibold border-b pb-2.5"
+                  style={{ borderColor: 'var(--card-border)' }}
+                >
+                  Space Export & Import (.zip)
+                </h2>
+                <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
+                  Export packages all raw documents, tags, chunk settings, and Golden QA cases into a
+                  portable <span className="font-mono">.zip</span> archive. Import merges an archive
+                  into this space or creates a new space.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    onClick={handleExportZip}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 hover:opacity-85 transition"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  >
+                    <Download className="w-3.5 h-3.5" /> Export {activeSpace.name}.zip
+                  </button>
+                  <button
+                    onClick={() => importMergeZipRef.current?.click()}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 hover:opacity-85 transition"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  >
+                    <Upload className="w-3.5 h-3.5" /> Import into {activeSpace.name}
+                  </button>
+                  <button
+                    onClick={() => importNewZipRef.current?.click()}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 hover:opacity-85 transition"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Import as new space
                   </button>
                 </div>
               </div>

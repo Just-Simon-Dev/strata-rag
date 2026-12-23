@@ -27,16 +27,19 @@ Always retrieve chunks before fetching full documents to keep token usage tight.
 
 - **Query phrasing**: Combine concrete identifiers (endpoint paths, function/type names, config keys) with 2–5 intent words. Avoid conversational filler.
 - **Mode selection**:
-  - `"hybrid"` *(default)*: Best general choice — fuses Qdrant cosine similarity + BM25 via Reciprocal Rank Fusion (`k=60`).
+  - `"hybrid"` *(default)*: Best general choice — fuses Qdrant dense ONNX embeddings (`BAAI/bge-small-en-v1.5`) + native sparse BM25 (`Qdrant/bm25`) via Reciprocal Rank Fusion.
   - `"bm25"`: Prefer for exact symbol names, error codes, CLI flags, or version strings.
   - `"semantic"`: Prefer for conceptual "how/why" questions when exact terms are unknown.
+- **Quality boosters (`rerank` & `expand_context`)**:
+  - Set `rerank: true` on nuanced or multi-concept queries to score top candidates with Strata's ONNX Cross-Encoder (`Xenova/ms-marco-MiniLM-L-6-v2`).
+  - Set `expand_context: true` when you need surrounding context (`chunk_index ± 1`) without fetching an entire large file via `get_document`.
 - **Context budget**: Keep `top_k` at `3`–`5` and `max_tokens` at `1200`–`1800` (default `1800`).
 - **Tag filtering**: Only set `tag` after seeing available tags in prior hits; guessing a tag filters out untagged documents.
-- **Retry strategy**: If `"hybrid"` returns weak hits, retry once with broader keywords or switch `mode` (`"bm25"` vs. `"semantic"`) before concluding the space lacks the info.
+- **Retry strategy**: If `"hybrid"` returns weak hits, retry once with `rerank: true` or broader keywords / alternate `mode` before concluding the space lacks the info.
 
 ### Stage 2 — `get_document` (Only When Needed)
 
-- Call `get_document` **only** when a matched chunk references surrounding sections, tables, or code blocks not included in the chunk snippet.
+- Call `get_document` **only** when even `expand_context: true` isn't enough and you need the complete file.
 - Pass `source_id` from the `search_space` result (`hit.source_id`, a 12-char hex ID) — **never** pass `filename` or `chunk_id`.
 
 ## 3. Writing & Updating Knowledge (`ingest_note`)

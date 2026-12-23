@@ -1,4 +1,4 @@
-"""SQLite metadata store for Strata spaces, sources, chunks, and MCP state."""
+"""SQLite metadata store for Strata spaces, sources, chunks, evals, and MCP state."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def init_db() -> None:
                 name TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
                 collection_name TEXT NOT NULL,
-                embedding_model TEXT NOT NULL DEFAULT 'local-ngram-384',
+                embedding_model TEXT NOT NULL DEFAULT 'BAAI/bge-small-en-v1.5 · 384d',
                 chunk_size INTEGER NOT NULL DEFAULT 512,
                 chunk_overlap INTEGER NOT NULL DEFAULT 64,
                 created_at TEXT NOT NULL,
@@ -82,6 +82,15 @@ def init_db() -> None:
                 token_estimate INTEGER NOT NULL,
                 metadata_json TEXT NOT NULL DEFAULT '{}',
                 FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE,
+                FOREIGN KEY (space_id) REFERENCES spaces(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS eval_cases (
+                id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL,
+                question TEXT NOT NULL,
+                expected_filename TEXT NOT NULL,
+                created_at TEXT NOT NULL,
                 FOREIGN KEY (space_id) REFERENCES spaces(id) ON DELETE CASCADE
             );
 
@@ -191,6 +200,20 @@ def list_sources(space_id: str) -> list[dict[str, Any]]:
             FROM sources
             WHERE space_id = ?
             ORDER BY updated_at DESC
+            """,
+            (space_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_sources_with_text(space_id: str) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, space_id, filename, source_type, tag, sha256, raw_text, chunk_count, status, created_at, updated_at
+            FROM sources
+            WHERE space_id = ?
+            ORDER BY filename ASC
             """,
             (space_id,),
         ).fetchall()
@@ -339,6 +362,25 @@ def get_chunks_for_source(space_id: str, source_id: str) -> list[dict[str, Any]]
         return result
 
 
+def get_neighbor_chunks(
+    space_id: str,
+    source_id: str,
+    center_index: int,
+    radius: int = 1,
+) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT chunk_index, heading, content, token_estimate
+            FROM chunks
+            WHERE space_id = ? AND source_id = ? AND chunk_index BETWEEN ? AND ?
+            ORDER BY chunk_index ASC
+            """,
+            (space_id, source_id, max(0, center_index - radius), center_index + radius),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def get_all_chunks_for_space(space_id: str) -> list[dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
@@ -356,6 +398,49 @@ def get_all_chunks_for_space(space_id: str) -> list[dict[str, Any]]:
             d["metadata"] = json.loads(d.pop("metadata_json"))
             result.append(d)
         return result
+
+
+def list_eval_cases(space_id: str) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, space_id, question, expected_filename, created_at
+            FROM eval_cases
+            WHERE space_id = ?
+            ORDER BY created_at ASC
+            """,
+            (space_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def create_eval_case(space_id: str, question: str, expected_filename: str) -> dict[str, Any]:
+    case_id = uuid.uuid4().hex[:10]
+    now = utc_now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO eval_cases (id, space_id, question, expected_filename, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (case_id, space_id, question.strip(), expected_filename.strip(), now),
+        )
+    return {
+        "id": case_id,
+        "space_id": space_id,
+        "question": question.strip(),
+        "expected_filename": expected_filename.strip(),
+        "created_at": now,
+    }
+
+
+def delete_eval_case(space_id: str, case_id: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM eval_cases WHERE space_id = ? AND id = ?",
+            (space_id, case_id),
+        )
+        return cur.rowcount > 0
 
 
 def list_mcp_tools() -> list[dict[str, Any]]:
